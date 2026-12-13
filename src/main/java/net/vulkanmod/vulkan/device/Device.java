@@ -70,8 +70,8 @@ public class Device {
 
         this.availableFeatures = VkPhysicalDeviceFeatures2.calloc().sType$Default();
 
-        this.availableFeatures11 = VkPhysicalDeviceVulkan11Features.malloc().sType$Default();
-        this.availableFeatures12 = VkPhysicalDeviceVulkan12Features.malloc().sType$Default();
+        this.availableFeatures11 = VkPhysicalDeviceVulkan11Features.calloc().sType$Default();
+        this.availableFeatures12 = VkPhysicalDeviceVulkan12Features.calloc().sType$Default();
         // 链式：core -> 11 -> 12
         this.availableFeatures.pNext(this.availableFeatures11.address());
         this.availableFeatures11.pNext(this.availableFeatures12.address());
