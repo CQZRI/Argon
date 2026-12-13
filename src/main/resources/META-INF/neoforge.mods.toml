@@ -5,11 +5,11 @@ license = "LGPL-3.0"
 [[mods]]
 modId = "vulkanmod"
 version = "0.6.8+26.2-dev"
-displayName = "VulkanMod (MaliVk)"
+displayName = "MaliVk"
 logoFile = "icon.png"
 authors = "Collateral, DeepSeek, cqzrl"
 description = '''
-Bring Vulkan to Minecraft!
+高性能 Vulkan 渲染路径，面向不支持官方 Vulkan 能力要求的设备（移动 GPU / 老显卡）。非 VulkanMod 分叉。
 '''
 
 [[dependencies.vulkanmod]]

@@ -1,60 +1,52 @@
-# <a href="https://github.com/xCollateral/VulkanMod"> <img src="./src/main/resources/assets/vulkanmod/vlogo.png" width="125"/> </a>
+# MaliVk
 
-# VulkanMod
+**为不支持官方 Vulkan 能力要求的设备，提供高性能的 Minecraft Vulkan 渲染路径。**
 
-This is a Minecraft mod that introduces a brand new **Vulkan** based voxel rendering engine to **Minecraft** in order to both replace the default OpenGL renderer and bring performance improvements and new features.
-The Vulkan API allows for modern device capabilities that are not possible, or not widely supported, on the default OpenGL renderer.
+MaliVk 不是 VulkanMod 的分叉，也不是它的续作或替代品。它针对的是一类被官方 Vulkan 后端**直接排除**的设备：显卡和驱动能跑 Vulkan，但缺少官方后端要求的 push descriptors、dynamic rendering 等能力——例如大量 Android 中端 GPU（Mali、Adreno、PowerVR）与 PC 老显卡。
 
-<p style="text-align: left;">
-    <a href="https://ko-fi.com/V7V7CHHJV"><img height="56" src="https://cdn.jsdelivr.net/npm/@intergrav/devins-badges@3/assets/cozy/donate/kofi-singular-alt_vector.svg" alt='Support me on ko-fi.com' style="margin: 5px 5px;"></a>
-    <a href="https://discord.gg/FVXg7AYR2Q"><img height="56" src="https://cdn.jsdelivr.net/npm/@intergrav/devins-badges@3/assets/cozy/social/discord-plural_vector.svg" alt='Discord' style="margin: 5px 5px;"></a>
-</p>
+> 官方后端：Vulkan 1.2 + dynamic rendering + push descriptors，不满足就退回 OpenGL。
+> MaliVk：把这些能力变成可降级项，让同一批设备重新获得原生 Vulkan 渲染。
 
-## Features
+## 目标设备
 
-Some of the main VulkanMod's features are:
-- Reduced CPU and GPU Overhead
-- Terrain rendering optimizations, ranging from optimized draw loop to section culling
-- Chunk building optimizations
-- Entity rendering optimizations
-- Native Wayland support (Linux specific)
-- Windowed fullscreen mode
+| 平台 | 典型设备 | 现状 |
+|---|---|---|
+| Android | 不支持 push descriptor 的 Mali / Adreno / PowerVR | 官方后端不可用，MaliVk 提供降级路径 |
+| PC | 老一代显卡、旧驱动、旧 Mesa 环境 | 官方后端可能判定不可用，MaliVk 同样适用 |
 
-## Installation
+## 架构
 
-### Download Links
+```
+Minecraft 26.2 / NeoForge
+        │
+        ├─ 接口层 MaliVk：实现 GpuDevice / CommandEncoder / RenderPass / GpuSurface
+        │     缺失能力时自动降级：描述符集替代 push、legacy render pass 替代 dynamic rendering、
+        │     逐 draw 回退替代 multi-draw、普通实例化替代 vertex attribute divisor
+        │
+        ├─ 渲染器：VulkanMod 渲染器代码的 26.2 移植（区块 / 实体 / GUI / 主通道 / 离屏交换链）
+        │
+        └─ 呈现层：Android 用 ANativeWindow 缓冲区零拷贝（dequeue → VkImage → blit → queueBuffer）；
+               PC 走标准交换链
+```
 
-<p style="text-align: left;">
-    <a href="https://modrinth.com/mod/vulkanmod/versions"><img src="https://cdn.jsdelivr.net/npm/@intergrav/devins-badges@3/assets/cozy/available/modrinth_vector.svg" alt="Modrinth" style="margin: 5px 5px;"></a>
-    <a href="https://www.curseforge.com/minecraft/mc-mods/vulkanmod"><img src="https://cdn.jsdelivr.net/npm/@intergrav/devins-badges@3/assets/cozy/available/curseforge_vector.svg" alt="Curseforge" style="margin: 5px 5px;"></a>
-</p>
+渲染器与接口层共用同一个 Vulkan 设备；主目标纹理以 MaliVk 类型暴露给 MC，清屏等操作由渲染器负责。
 
-### Install guide:
-![fabric](https://cdn.jsdelivr.net/npm/@intergrav/devins-badges@3/assets/cozy/supported/fabric_vector.svg)
+## 与 VulkanMod 的关系
 
-- Install the [fabric modloader](https://fabricmc.net).
-- Download and put the `VulkanMod.jar` file into `.minecraft/mods`
+本项目基于 VulkanMod 的渲染器代码，完成了 26.2 / NeoForge 移植，并重写了整个图形接口层（MaliVk）。它不是 VulkanMod 的分支方向：VulkanMod 关注桌面高端设备上的性能，MaliVk 关注「被官方能力门槛挡住的设备」如何跑起来。
 
-## What about shaders?
+## 状态
 
-### If you want to use shaders with VulkanMod, then check out [**Beryl**](https://modrinth.com/mod/beryl)
+开发中。已在 Mali-G57 真机上跑通：Vulkan 设备创建、管线编译、命令提交、零拷贝呈现链路；渲染循环仍在调试驱动级问题，Sodium 兼容层同步推进。
 
-<a href="https://modrinth.com/mod/beryl"> <img src="https://cdn.modrinth.com/data/rYeGeBaO/4095a8bee8b54b4f88692e63f0202b45a3106c6b_96.webp" width="56" alt="beryl" style="margin: 5px 5px;"/> </a>
+## 构建
 
+```sh
+# 依赖：JDK 25、Android NDK、MC 26.2 依赖库
+./build.sh
+```
 
-## Issues
-
-Remember to check the [Wiki](https://github.com/xCollateral/VulkanMod/wiki) we wrote before asking for support!
-
-If you found an issue that hasn't already been reported, then open a new instance in the [issue tab](https://github.com/xCollateral/VulkanMod/issues)
-
-
-
----
-
-Developing this mod requires huge amounts of time and effort. If you want to help me continue developing this project, consider buying me a coffee.
-
-<a href="https://ko-fi.com/V7V7CHHJV"><img src="https://storage.ko-fi.com/cdn/brandasset/v2/support_me_on_kofi_dark.png" width=260 alt='Support me on ko-fi.com'></a>
+环境变量可覆盖默认路径：`ANDROID_NDK`、`MC_LIBS`、`MC_JAR`、`NATIVE_DIR`、`OUT_JAR`。
 
 ## 调试与覆盖开关
 
@@ -72,3 +64,11 @@ Developing this mod requires huge amounts of time and effort. If you want to hel
 | `-Dmalivk.forceNoMultiDrawDirect=true` | 禁止声明 interleaved multi-draw（Sodium 改走 indirect 路径） |
 
 未指定任何开关时：Android 上走「离屏渲染 + C 层零拷贝呈现」，桌面走标准交换链。
+
+## 致谢
+
+渲染器与部分基础设施源自 [VulkanMod](https://github.com/xCollateral/VulkanMod)（LGPL-3.0）。接口层的降级设计参考了 [LavaFlow](https://github.com/BZLZHH/LavaFlow) 与 Metallum 的接口实现思路。
+
+## 许可证
+
+LGPL-3.0，详见 [LICENSE](LICENSE)。
