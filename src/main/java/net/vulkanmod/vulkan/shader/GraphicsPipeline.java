@@ -239,7 +239,8 @@ public class GraphicsPipeline extends Pipeline {
                     vkmod$colorFmt = vkmod$fb.getFormat();
                     vkmod$depthFmt = vkmod$fb.getDepthFormat();
                     vkmod$passId = state.renderPass != null ? state.renderPass.getId() : -1;
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    net.vulkanmod.vulkan.util.SilentFailure.log("管线失败诊断格式探测", t);
                 }
                 net.vulkanmod.Initializer.LOGGER.warn(
                         "[vkpipeline-fail] {} result={} dynRen={} pass={} colorFmt={} depthFmt={} vtxBindings={} vtxAttrs={} topo={} poly={} cull={} front={} depthTest={} depthWrite={} cmp={} samples={} dynStates={}",

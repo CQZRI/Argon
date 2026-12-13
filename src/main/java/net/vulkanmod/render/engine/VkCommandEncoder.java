@@ -145,7 +145,8 @@ public class VkCommandEncoder implements CommandEncoderBackend {
                 var mainFb = Renderer.getInstance().getSwapChain();
                 VkRenderPass.vkmod$curColorFmt = mainFb.getFormat();
                 VkRenderPass.vkmod$curDepthFmt = mainFb.getDepthFormat();
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                net.vulkanmod.vulkan.util.SilentFailure.log("render-pass 主目标格式探测", t);
                 vkmod$setFormats(colorView, depthView);
             }
         } else {
@@ -164,14 +165,16 @@ public class VkCommandEncoder implements CommandEncoderBackend {
         try {
             VkRenderPass.vkmod$curColorFmt = ((VkGpuTexture) ((VkTextureView) colorView).texture())
                     .getVulkanImage().format;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            net.vulkanmod.vulkan.util.SilentFailure.log("render-pass 颜色格式探测", t);
             VkRenderPass.vkmod$curColorFmt = org.lwjgl.vulkan.VK10.VK_FORMAT_UNDEFINED;
         }
         if (depthView != null) {
             try {
                 VkRenderPass.vkmod$curDepthFmt = ((VkGpuTexture) depthView.texture()).getVulkanImage().format;
                 return;
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                net.vulkanmod.vulkan.util.SilentFailure.log("render-pass 深度格式探测", t);
             }
         }
         VkRenderPass.vkmod$curDepthFmt = org.lwjgl.vulkan.VK10.VK_FORMAT_UNDEFINED;
@@ -268,13 +271,15 @@ public class VkCommandEncoder implements CommandEncoderBackend {
                 try {
                     VkRenderPass.vkmod$curColorFmt = ((VkGpuTexture) ((VkTextureView) colorAttachmentView).texture())
                             .getVulkanImage().format;
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    net.vulkanmod.vulkan.util.SilentFailure.log("clear 通道颜色格式探测", t);
                     VkRenderPass.vkmod$curColorFmt = org.lwjgl.vulkan.VK10.VK_FORMAT_UNDEFINED;
                 }
                 if (depthTexture != null) {
                     try {
                         VkRenderPass.vkmod$curDepthFmt = ((VkGpuTexture) depthTexture.texture()).getVulkanImage().format;
-                    } catch (Throwable ignored) {
+                    } catch (Throwable t) {
+                        net.vulkanmod.vulkan.util.SilentFailure.log("clear 通道深度格式探测", t);
                         VkRenderPass.vkmod$curDepthFmt = org.lwjgl.vulkan.VK10.VK_FORMAT_UNDEFINED;
                     }
                 } else {

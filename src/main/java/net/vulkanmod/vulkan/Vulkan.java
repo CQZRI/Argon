@@ -184,7 +184,8 @@ public class Vulkan {
                     handle = current;
                 }
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            net.vulkanmod.vulkan.util.SilentFailure.log("窗口句柄获取", t);
         }
 
         window = handle;

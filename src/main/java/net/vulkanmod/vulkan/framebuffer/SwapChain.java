@@ -100,7 +100,8 @@ public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
                     w = ww[0];
                     h = hh[0];
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                net.vulkanmod.vulkan.util.SilentFailure.log("离屏帧缓冲尺寸获取", t);
             }
             this.width = w;
             this.height = h;

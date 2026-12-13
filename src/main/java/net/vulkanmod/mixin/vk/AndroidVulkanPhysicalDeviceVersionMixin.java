@@ -29,7 +29,8 @@ public abstract class AndroidVulkanPhysicalDeviceVersionMixin {
             if (props.apiVersion() < VK12.VK_API_VERSION_1_2) {
                 MemoryUtil.memPutInt(props.address() + VkPhysicalDeviceProperties.APIVERSION, VK12.VK_API_VERSION_1_2);
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            net.vulkanmod.vulkan.util.SilentFailure.log("物理设备版本伪装", t);
         }
     }
 }

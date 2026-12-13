@@ -26,7 +26,8 @@ public class Initializer {
 
             try {
                 vkClass.getMethod("destroy").invoke(null);
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                net.vulkanmod.vulkan.util.SilentFailure.log("VK.destroy 反射", t);
             }
 
             Object provider = Class.forName("net.vulkanmod.vulkan.ffm.VulkanFunctionProvider")
