@@ -60,9 +60,10 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
     private final Map<String, TextureBinding> textures = new HashMap<>();
     private VkLibraryRenderPipeline pipeline;
     private boolean descriptorsDirty = true;
+    private VkLibraryDescriptorCache.Key descriptorProbe;
+    private int viewportX, viewportY, viewportWidth, viewportHeight;
     private boolean begun;
     private boolean ended;
-    private final boolean rendererOwned;
 
     // Fixed-function state buffered until the pass begins; recorded directly afterwards.
     private int scissorX;
@@ -100,6 +101,8 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         if (extentView == null) throw new IllegalArgumentException("Render pass has no attachments");
         outputWidth = extentView.getWidth(0);
         outputHeight = extentView.getHeight(0);
+        viewportWidth = outputWidth;
+        viewportHeight = outputHeight;
 
         colorViews = new VkLibraryGpuTextureView[colors.size()];
         boolean clears = depth != null && depth.clearValue().isPresent();
@@ -139,16 +142,6 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         scissorY = area.y();
         scissorWidth = area.width();
         scissorHeight = area.height();
-
-        boolean owned = false;
-        for (VkLibraryGpuTextureView view : colorViews) {
-            if (view != null && view.texture().isExternal()) { owned = true; break; }
-        }
-        if (!owned && depthView != null && depthView.texture().isExternal()) owned = true;
-        // 实验开关：默认关闭，只有显式启用时才把主目标 pass 生命周期交给渲染器
-        boolean assumeOwned = Boolean.parseBoolean(
-                System.getProperty("vklibrary.assumeRendererOwnedMainTarget", "false"));
-        this.rendererOwned = owned && assumeOwned;
     }
 
     /**
@@ -160,25 +153,6 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
     void ensureBegun() {
         if (begun) return;
         begun = true;
-        if (rendererOwned) {
-            // 主目标作用域归渲染器：只记录状态，不重复 begin / 不重复转换布局
-            if (pipeline != null) recordPipelineBind();
-            if (pendingVertexMask != 0) {
-                try (MemoryStack stack = stackPush()) {
-                    for (int slot = 0; slot < pendingVertexBuffers.length; slot++) {
-                        if ((pendingVertexMask & (1 << slot)) == 0) continue;
-                        vkCmdBindVertexBuffers(encoder.commandBuffer(), slot,
-                                stack.longs(pendingVertexBuffers[slot]), stack.longs(pendingVertexOffsets[slot]));
-                    }
-                }
-                pendingVertexMask = 0;
-            }
-            if (pendingIndexType >= 0) {
-                vkCmdBindIndexBuffer(encoder.commandBuffer(), pendingIndexBuffer, 0, pendingIndexType);
-                pendingIndexType = -1;
-            }
-            return;
-        }
         for (TextureBinding binding : textures.values()) {
             VkLibraryGpuTexture sampled = binding.view.texture();
             if (sampled.layout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -221,7 +195,6 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
     void end() {
         if (ended) return;
         ended = true;
-        if (rendererOwned) return;
         if (!begun) {
             if (!hasClears) return;
             ensureBegun();
@@ -353,8 +326,8 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
     }
 
     private void setViewport(MemoryStack stack) {
-        VkViewport.Buffer viewport = VkViewport.calloc(1, stack).x(0).y(0)
-                .width(outputWidth).height(outputHeight).minDepth(0).maxDepth(1);
+        VkViewport.Buffer viewport = VkViewport.calloc(1, stack).x(viewportX).y(viewportY)
+                .width(viewportWidth).height(viewportHeight).minDepth(0).maxDepth(1);
         vkCmdSetViewport(encoder.commandBuffer(), 0, viewport);
     }
 
@@ -380,17 +353,28 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
     @Override public void pushDebugGroup(Supplier<String> label) {}
     @Override public void popDebugGroup() {}
     @Override public void setPipeline(RenderPipeline pipeline) {
-        this.pipeline = encoder.device().pipeline(pipeline);
-        if (!this.pipeline.isValid()) throw new IllegalStateException("Pipeline is invalid: " + pipeline.getLocation());
+        VkLibraryRenderPipeline next = encoder.device().pipeline(pipeline);
+        if (!next.isValid()) throw new IllegalStateException("Pipeline is invalid: " + pipeline.getLocation());
+        if (this.pipeline == next) return;
+        this.pipeline = next;
+        descriptorProbe = null;
         if (begun) recordPipelineBind();
         descriptorsDirty = true;
     }
     @Override public void bindTexture(String name, GpuTextureView texture, GpuSampler sampler) {
         if ((texture == null) != (sampler == null)) throw new IllegalArgumentException("Texture and sampler must both be null or non-null");
         if (texture == null) {
-            textures.remove(name);
+            if (textures.remove(name) == null) return;
         } else {
-            textures.put(name, new TextureBinding(view(texture), (VkLibraryGpuSampler)sampler));
+            TextureBinding current = textures.get(name);
+            if (current == null) {
+                textures.put(name, new TextureBinding(view(texture), (VkLibraryGpuSampler) sampler));
+            } else {
+                if (current.view == texture && current.sampler == sampler
+                        && current.view.texture().layout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
+                current.view = view(texture);
+                current.sampler = (VkLibraryGpuSampler) sampler;
+            }
         }
         descriptorsDirty = true;
     }
@@ -398,7 +382,9 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         setUniform(name, buffer.slice());
     }
     @Override public void setUniform(String name, GpuBufferSlice buffer) {
-        uniforms.put(name, buffer);
+        GpuBufferSlice previous = uniforms.put(name, buffer);
+        if (previous != null && previous.buffer() == buffer.buffer() && previous.offset() == buffer.offset()
+                && previous.length() == buffer.length() && !buffer.buffer().isClosed()) return;
         descriptorsDirty = true;
     }
     @Override public void enableScissor(int x, int y, int width, int height) {
@@ -452,14 +438,12 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
      */
     @Override public void multiDrawIndexed(IntBuffer indexInfo, int instanceCount, int firstInstance, int drawCount) {
         if (drawCount <= 0) return;
+        if (drawCount > indexInfo.remaining() / INDEXED_INFO_INTS) {
+            throw new IllegalArgumentException("Not enough indexed draw records for " + drawCount + " draws");
+        }
         pushDescriptors();
         VkCommandBuffer commandBuffer = encoder.commandBuffer();
-        if (indexInfo.isDirect()) {
-            int requiredInts = drawCount * (VkMultiDrawIndexedInfoEXT.SIZEOF / Integer.BYTES);
-            if (requiredInts > indexInfo.remaining()) {
-                throw new IllegalArgumentException("drawCount " + drawCount + " requires " + requiredInts
-                        + " ints but indexInfo has only " + indexInfo.remaining() + " remaining");
-            }
+        if (indexInfo.isDirect() && indexInfo.order() == java.nio.ByteOrder.nativeOrder()) {
             long record = MemoryUtil.memAddress(indexInfo);
             for (int draw = 0; draw < drawCount; draw++) {
                 vkCmdDrawIndexed(commandBuffer,
@@ -483,6 +467,9 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
     }
     @Override public void multiDrawIndexed(PointerBuffer buffers, IntBuffer counts, IntBuffer baseVertices, int instanceCount) { unsupported(); }
     @Override public void drawIndexedIndirect(GpuBufferSlice buffer, int count) {
+        if (count <= 0) return;
+        long bytes = (long) count * VkDrawIndexedIndirectCommand.SIZEOF;
+        if (bytes > buffer.length()) throw new IllegalArgumentException("Indexed draw exceeds parameter slice");
         pushDescriptors();
         VkLibraryGpuBuffer parameters = (VkLibraryGpuBuffer) buffer.buffer();
         if (count <= 1 || context.multiDrawIndirect()) {
@@ -494,8 +481,8 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         // makes the driver re-validate the parameter buffer every time, which costs far more than the
         // draw itself. When the parameters are in host memory that is currently mapped, read them here
         // and record plain indexed draws instead, which is the same command count on a cheaper path.
-        long hostBase = parameters.mappedPhysicalBase;
-        if (hostBase == 0) {
+        long base = parameters.copyMapped(buffer.offset(), bytes, encoder);
+        if (base == 0) {
             for (int draw = 0; draw < count; draw++) {
                 vkCmdDrawIndexedIndirect(encoder.commandBuffer(), parameters.handle(),
                         buffer.offset() + (long) draw * VkDrawIndexedIndirectCommand.SIZEOF,
@@ -504,12 +491,6 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
             return;
         }
         VkCommandBuffer commandBuffer = encoder.commandBuffer();
-        // Copy the range out in one sequential pass before reading fields from it. The allocation asks
-        // for host-cached memory, but that is a preference: where the device offers only uncached host
-        // memory this keeps the cost of reading it to one streaming copy instead of many narrow reads.
-        int bytes = count * VkDrawIndexedIndirectCommand.SIZEOF;
-        long base = encoder.readbackScratch(bytes);
-        MemoryUtil.memCopy(hostBase + buffer.offset(), base, bytes);
         for (int draw = 0; draw < count; draw++) {
             long command = base + (long) draw * VkDrawIndexedIndirectCommand.SIZEOF;
             vkCmdDrawIndexed(commandBuffer,
@@ -538,6 +519,10 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
     @Override public void multiDraw(IntBuffer counts, int firstInstance, int instanceCount, int firstVertex) { unsupported(); }
     @Override public void multiDraw(IntBuffer counts, IntBuffer firstVertices, int instanceCount) { unsupported(); }
     @Override public void drawIndirect(GpuBufferSlice buffer, int count) {
+        if (count <= 0) return;
+        if ((long) count * VkDrawIndirectCommand.SIZEOF > buffer.length()) {
+            throw new IllegalArgumentException("Draw exceeds parameter slice");
+        }
         pushDescriptors();
         long handle = ((VkLibraryGpuBuffer) buffer.buffer()).handle();
         if (count <= 1 || context.multiDrawIndirect()) {
@@ -575,7 +560,7 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         if (context.pushDescriptors()) {
             try (MemoryStack stack = stackPush()) {
                 vkCmdPushDescriptorSetKHR(encoder.commandBuffer(), VK_PIPELINE_BIND_POINT_GRAPHICS,
-                        pipeline.pipelineLayout(), 0, buildWrites(stack, entries, 0, false));
+                        pipeline.pipelineLayout(), 0, buildWrites(stack, entries, false));
             }
             descriptorsDirty = false;
             return;
@@ -586,60 +571,41 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         // combination that has not been seen before.
         boolean dynamic = pipeline.dynamicUniforms();
         int entryCount = entries.size();
-        long[] keyValues = new long[entryCount * 3];
-        long[] resourceHandles = new long[entryCount * 2];
-        int handleCount = 0;
-        int dynamicCount = 0;
-        for (int i = 0; i < entryCount; i++) {
-            VkLibraryRenderPipeline.Entry entry = entries.get(i);
-            int at = i * 3;
-            switch (entry.type()) {
-                case UNIFORM_BUFFER -> {
-                    GpuBufferSlice slice = requireUniform(entry.name());
-                    keyValues[at] = ((VkLibraryGpuBuffer) slice.buffer()).handle();
-                    keyValues[at + 1] = dynamic ? 0 : slice.offset();
-                    keyValues[at + 2] = slice.length();
-                    resourceHandles[handleCount++] = keyValues[at];
-                    if (dynamic) dynamicCount++;
-                }
-                case TEXEL_BUFFER -> {
-                    GpuBufferSlice slice = requireUniform(entry.name());
-                    keyValues[at] = ((VkLibraryGpuBuffer) slice.buffer()).handle();
-                    keyValues[at + 1] = slice.offset();
-                    keyValues[at + 2] = slice.length();
-                    resourceHandles[handleCount++] = keyValues[at];
-                }
-                case SAMPLED_IMAGE -> {
+        if (descriptorProbe == null) {
+            descriptorProbe = new VkLibraryDescriptorCache.Key(pipeline.descriptorSetLayout(), new long[entryCount * 3]);
+        }
+        long[] keyValues = descriptorProbe.values;
+        VkLibraryDescriptorCache cache = encoder.device().descriptorCache();
+        try (MemoryStack stack = stackPush()) {
+            IntBuffer dynamicOffsets = dynamic ? stack.mallocInt(entryCount) : null;
+            for (int i = 0; i < entryCount; i++) {
+                VkLibraryRenderPipeline.Entry entry = entries.get(i);
+                int at = i * 3;
+                if (entry.type() == VkLibraryRenderPipeline.EntryType.SAMPLED_IMAGE) {
                     TextureBinding binding = textures.get(entry.name());
                     if (binding == null) throw new IllegalStateException("Missing sampled image " + entry.name());
                     keyValues[at] = binding.view.handle();
                     keyValues[at + 1] = binding.sampler.handle();
-                    resourceHandles[handleCount++] = keyValues[at];
-                    resourceHandles[handleCount++] = keyValues[at + 1];
+                } else {
+                    GpuBufferSlice slice = requireUniform(entry.name());
+                    boolean useOffset = dynamic && entry.type() == VkLibraryRenderPipeline.EntryType.UNIFORM_BUFFER;
+                    keyValues[at] = ((VkLibraryGpuBuffer) slice.buffer()).handle();
+                    keyValues[at + 1] = useOffset ? 0 : slice.offset();
+                    keyValues[at + 2] = slice.length();
+                    if (useOffset) dynamicOffsets.put((int) slice.offset());
                 }
             }
-        }
-        VkLibraryDescriptorCache cache = encoder.device().descriptorCache();
-        VkLibraryDescriptorCache.Key key = new VkLibraryDescriptorCache.Key(pipeline.descriptorSetLayout(), keyValues);
-        long descriptorSet = cache.lookup(key);
-        boolean reused = descriptorSet != 0;
-        if (reused) VkLibraryFrameStats.descriptorSetReused();
-        try (MemoryStack stack = stackPush()) {
-            if (!reused) {
-                descriptorSet = cache.allocateAndStore(key, pipeline.descriptorSetLayout(),
-                        java.util.Arrays.copyOf(resourceHandles, handleCount));
-                vkUpdateDescriptorSets(context.device(), buildWrites(stack, entries, descriptorSet, dynamic), null);
+            long descriptorSet = cache.lookup(descriptorProbe);
+            if (descriptorSet != 0) {
+                VkLibraryFrameStats.descriptorSetReused();
+            } else {
+                // Resolve buffer views and validate image layouts before publishing a cache entry.
+                VkWriteDescriptorSet.Buffer writes = buildWrites(stack, entries, dynamic);
+                descriptorSet = cache.allocateAndStore(descriptorProbe, entries);
+                for (int i = 0; i < entryCount; i++) writes.get(i).dstSet(descriptorSet);
+                vkUpdateDescriptorSets(context.device(), writes, null);
             }
-            IntBuffer dynamicOffsets = null;
-            if (dynamicCount > 0) {
-                dynamicOffsets = stack.mallocInt(dynamicCount);
-                for (int i = 0; i < entryCount; i++) {
-                    VkLibraryRenderPipeline.Entry entry = entries.get(i);
-                    if (entry.type() != VkLibraryRenderPipeline.EntryType.UNIFORM_BUFFER) continue;
-                    dynamicOffsets.put((int) requireUniform(entry.name()).offset());
-                }
-                dynamicOffsets.flip();
-            }
+            if (dynamicOffsets != null) dynamicOffsets.flip();
             vkCmdBindDescriptorSets(encoder.commandBuffer(), VK_PIPELINE_BIND_POINT_GRAPHICS,
                     pipeline.pipelineLayout(), 0, stack.longs(descriptorSet), dynamicOffsets);
         }
@@ -647,12 +613,11 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
     }
 
     /**
-     * Fills descriptor writes for these bindings. With {@code descriptorSet} zero the writes are for
-     * a push-descriptor recording; with {@code dynamicUniforms} the uniform writes carry offset zero
+     * Builds writes before the target set is assigned. With dynamic uniforms the offset is zero
      * because the actual offset arrives at bind time.
      */
     private VkWriteDescriptorSet.Buffer buildWrites(MemoryStack stack, List<VkLibraryRenderPipeline.Entry> entries,
-                                                    long descriptorSet, boolean dynamicUniforms) {
+                                                    boolean dynamicUniforms) {
         VkLibraryDescriptorCache cache = encoder.device().descriptorCache();
         VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(entries.size(), stack);
         for (int i = 0; i < entries.size(); i++) {
@@ -660,7 +625,6 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
             VkWriteDescriptorSet write = writes.get(i).sType$Default().dstBinding(i)
                     .dstArrayElement(0).descriptorCount(1)
                     .descriptorType(pipeline.vkDescriptorType(entry.type()));
-            if (descriptorSet != 0) write.dstSet(descriptorSet);
             switch (entry.type()) {
                 case UNIFORM_BUFFER -> {
                     GpuBufferSlice slice = requireUniform(entry.name());
@@ -701,7 +665,14 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
 
     private static void unsupported() { throw new UnsupportedOperationException("VkLibrary graphics pipeline binding is not initialized"); }
 
-    @Override
+    // Also used by loaders which extend the vanilla 26.2 pass interface.
     public void setViewport(int x, int y, int width, int height) {
+        viewportX = x;
+        viewportY = y;
+        viewportWidth = width;
+        viewportHeight = height;
+        if (begun) {
+            try (MemoryStack stack = stackPush()) { setViewport(stack); }
+        }
     }
 }

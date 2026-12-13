@@ -136,4 +136,14 @@ public final class AndroidPresenter {
             return false;
         }
     }
+
+    /** 释放 CPU 回读缓冲等进程级资源。 */
+    public static void cleanUp() {
+        if (cpuPointer != 0L) {
+            MemoryUtil.nmemFree(cpuPointer);
+            cpuPointer = 0L;
+            cpuCapacity = 0L;
+        }
+        logCounter = 0;
+    }
 }

@@ -7,6 +7,7 @@ import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 final class VkLibraryTransientMemory implements TransientMemory {
@@ -24,10 +25,12 @@ final class VkLibraryTransientMemory implements TransientMemory {
     private int mappedBlockIndex = -1;
     private int gpuBlockIndex = -1;
 
-    private static final class MappedBlock {
+    private static final class MappedBlock implements Block {
         final VkLibraryGpuBuffer buffer;
         final GpuBufferSlice.MappedView mapping;
         long offset;
+
+        @Override public long capacity() { return buffer.size(); }
 
         MappedBlock(VkLibraryGpuBuffer buffer, GpuBufferSlice.MappedView mapping) {
             this.buffer = buffer;
@@ -35,9 +38,11 @@ final class VkLibraryTransientMemory implements TransientMemory {
         }
     }
 
-    private static final class GpuBlock {
+    private static final class GpuBlock implements Block {
         final VkLibraryGpuBuffer buffer;
         long offset;
+
+        @Override public long capacity() { return buffer.size(); }
 
         GpuBlock(VkLibraryGpuBuffer buffer) {
             this.buffer = buffer;
@@ -90,8 +95,8 @@ final class VkLibraryTransientMemory implements TransientMemory {
 
     GpuBufferSlice uploadStaging(ByteBuffer source, long alignment) {
         GpuBufferSlice.MappedView allocation = allocateMapped(source.remaining(), alignment);
-        MemoryUtil.memCopy(MemoryUtil.memAddress(source) + source.position(),
-                MemoryUtil.memAddress(allocation.data()), source.remaining());
+        // Absolute bulk copy accepts heap, direct and read-only sources without advancing them.
+        allocation.data().put(0, source, source.position(), source.remaining());
         return allocation.slice();
     }
 
@@ -112,9 +117,28 @@ final class VkLibraryTransientMemory implements TransientMemory {
     @Override public List<GpuBufferSlice> multiUploadGpu(List<ByteBuffer> sources, long alignment, int usage) {
         List<GpuBufferSlice> result = new ArrayList<>(sources.size());
         for (ByteBuffer source : sources) {
-            result.add(uploadGpu(List.of(source), alignment, usage, 0, 1));
+            GpuBufferSlice staging = uploadStaging(source, alignment);
+            GpuBufferSlice destination = allocateDeviceLocal(staging.length(), alignment);
+            encoder.copyToBuffer(staging, destination);
+            result.add(destination);
         }
         return result;
+    }
+
+    // Only the unused suffix is eligible. A large upload must not strand smaller blocks
+    // or allocate another oversized block every time the same submit slot is recycled.
+    private interface Block {
+        long capacity();
+    }
+
+    private static <B extends Block> B takeBlock(List<B> blocks, int next, long size) {
+        for (int i = next; i < blocks.size(); i++) {
+            B block = blocks.get(i);
+            if (block.capacity() < size) continue;
+            if (i != next) Collections.swap(blocks, next, i);
+            return block;
+        }
+        return null;
     }
 
     private GpuBufferSlice.MappedView allocateMapped(long size, long alignment) {
@@ -122,18 +146,21 @@ final class VkLibraryTransientMemory implements TransientMemory {
         long requiredAlignment = Math.max(1, alignment);
         MappedBlock block = mappedBlockIndex < 0 ? null : mappedBlocks.get(mappedBlockIndex);
         long offset = block == null ? 0 : alignUp(block.offset, requiredAlignment);
-        if (block == null || offset + size > block.buffer.size()) {
+        if (block == null || size > block.buffer.size() - offset) {
             int nextIndex = mappedBlockIndex + 1;
-            if (nextIndex < mappedBlocks.size() && mappedBlocks.get(nextIndex).buffer.size() >= size) {
-                block = mappedBlocks.get(nextIndex);
-            } else {
+            block = takeBlock(mappedBlocks, nextIndex, size);
+            if (block == null) {
                 long capacity = Math.max(BLOCK_SIZE, alignUp(size, requiredAlignment));
                 VkLibraryGpuBuffer buffer = (VkLibraryGpuBuffer)device.createBuffer(
                         () -> "VkLibrary transient mapped block",
                         ALL_GPU_USAGES | GpuBuffer.USAGE_MAP_WRITE, capacity);
-                block = new MappedBlock(buffer, buffer.map(false, true));
-                mappedBlocks.add(block);
-                nextIndex = mappedBlocks.size() - 1;
+                try {
+                    block = new MappedBlock(buffer, buffer.map(false, true));
+                } catch (RuntimeException | Error failure) {
+                    buffer.close();
+                    throw failure;
+                }
+                mappedBlocks.add(nextIndex, block);
             }
             mappedBlockIndex = nextIndex;
             offset = 0;
@@ -149,17 +176,15 @@ final class VkLibraryTransientMemory implements TransientMemory {
         long requiredAlignment = Math.max(1, alignment);
         GpuBlock block = gpuBlockIndex < 0 ? null : gpuBlocks.get(gpuBlockIndex);
         long offset = block == null ? 0 : alignUp(block.offset, requiredAlignment);
-        if (block == null || offset + size > block.buffer.size()) {
+        if (block == null || size > block.buffer.size() - offset) {
             int nextIndex = gpuBlockIndex + 1;
-            if (nextIndex < gpuBlocks.size() && gpuBlocks.get(nextIndex).buffer.size() >= size) {
-                block = gpuBlocks.get(nextIndex);
-            } else {
+            block = takeBlock(gpuBlocks, nextIndex, size);
+            if (block == null) {
                 long capacity = Math.max(BLOCK_SIZE, alignUp(size, requiredAlignment));
                 VkLibraryGpuBuffer buffer = (VkLibraryGpuBuffer)device.createBuffer(
                         () -> "VkLibrary transient GPU block", ALL_GPU_USAGES, capacity);
                 block = new GpuBlock(buffer);
-                gpuBlocks.add(block);
-                nextIndex = gpuBlocks.size() - 1;
+                gpuBlocks.add(nextIndex, block);
             }
             gpuBlockIndex = nextIndex;
             offset = 0;
@@ -172,11 +197,11 @@ final class VkLibraryTransientMemory implements TransientMemory {
         long size = 0;
         for (ByteBuffer source : sources) size = Math.addExact(size, source.remaining());
         GpuBufferSlice.MappedView allocation = allocateMapped(size, alignment);
-        long destination = MemoryUtil.memAddress(allocation.data());
-        long offset = 0;
+        ByteBuffer destination = allocation.data();
+        int offset = 0;
         for (ByteBuffer source : sources) {
             int length = source.remaining();
-            MemoryUtil.memCopy(MemoryUtil.memAddress(source) + source.position(), destination + offset, length);
+            destination.put(offset, source, source.position(), length);
             offset += length;
         }
         return allocation.slice();
@@ -190,10 +215,8 @@ final class VkLibraryTransientMemory implements TransientMemory {
     }
 
     void recycle() {
-        for (MappedBlock block : mappedBlocks) block.offset = 0;
-        for (GpuBlock block : gpuBlocks) block.offset = 0;
-        mappedBlockIndex = mappedBlocks.isEmpty() ? -1 : 0;
-        gpuBlockIndex = gpuBlocks.isEmpty() ? -1 : 0;
+        // The first allocation from each selected block starts at zero.
+        mappedBlockIndex = gpuBlockIndex = -1;
     }
 
     void destroy() {

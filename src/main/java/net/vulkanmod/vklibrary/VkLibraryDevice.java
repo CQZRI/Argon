@@ -34,7 +34,7 @@ public final class VkLibraryDevice implements GpuDeviceBackend {
         if (source instanceof net.vulkanmod.render.engine.VkGpuTexture vk) {
             return wrappedTextures.computeIfAbsent(source, key -> {
                 net.vulkanmod.vulkan.texture.VulkanImage image = vk.getVulkanImage();
-                return VkLibraryGpuTexture.wrap(this, vk, image.getId(), image::getCurrentLayout);
+                return VkLibraryGpuTexture.wrap(this, vk, image);
             });
         }
         return source;
@@ -43,7 +43,32 @@ public final class VkLibraryDevice implements GpuDeviceBackend {
     /** 为渲染器纹理提供 VkLibrary 视图（缓存）。 */
     public GpuTextureView viewFor(GpuTexture source) {
         if (!(wrapVulkanTexture(source) instanceof VkLibraryGpuTexture mali)) return null;
-        return wrappedViews.computeIfAbsent(source, key -> new VkLibraryGpuTextureView(this, mali, 0, mali.getMipLevels()));
+        VkLibraryGpuTextureView view = wrappedViews.get(mali);
+        if (view == null || view.isClosed()) {
+            view = new VkLibraryGpuTextureView(this, mali, 0, mali.getMipLevels());
+            wrappedViews.put(mali, view);
+        }
+        return view;
+    }
+
+    /** Retire only swapchain attachments. Other wrapped textures can survive a resize. */
+    public void releaseWrappedAttachment(long image) {
+        var iterator = wrappedTextures.values().iterator();
+        while (iterator.hasNext()) {
+            VkLibraryGpuTexture texture = iterator.next();
+            if (texture.handle() != image) continue;
+            VkLibraryGpuTextureView view = wrappedViews.remove(texture);
+            if (view != null) view.close();
+            texture.close();
+            iterator.remove();
+        }
+    }
+
+    private void releaseWrappedTextures() {
+        for (VkLibraryGpuTextureView view : wrappedViews.values()) view.close();
+        wrappedViews.clear();
+        for (VkLibraryGpuTexture texture : wrappedTextures.values()) texture.close();
+        wrappedTextures.clear();
     }
 
     private static final System.Logger LOGGER = System.getLogger(VkLibraryDevice.class.getName());
@@ -217,13 +242,14 @@ public final class VkLibraryDevice implements GpuDeviceBackend {
     @Override public GpuTexture createTexture(Supplier<String> label, int usage, GpuFormat format, int width, int height, int layers, int mips) {
         return createTexture(label == null ? "" : label.get(), usage, format, width, height, layers, mips);
     }
-    private static final java.util.concurrent.atomic.AtomicInteger VKMOD$TEX_COUNT = new java.util.concurrent.atomic.AtomicInteger();
+    private int diagnosticTextures;
 
     @Override public GpuTexture createTexture(String label, int usage, GpuFormat format, int width, int height, int layers, int mips) {
         ensureOpen();
-        int vkmod$n = VKMOD$TEX_COUNT.incrementAndGet();
-        if (vkmod$n <= 20) LOGGER.log(System.Logger.Level.INFO,
-                "[vkdiag] createTexture#" + vkmod$n + " " + label + " " + width + "x" + height + " mips=" + mips);
+        if (diagnosticTextures < 20 && net.vulkanmod.vulkan.VkOptions.probes()) {
+            LOGGER.log(System.Logger.Level.INFO, "[vkdiag] createTexture#" + (++diagnosticTextures)
+                    + " " + label + " " + width + "x" + height + " mips=" + mips);
+        }
         return new VkLibraryGpuTexture(this, usage, label, format, width, height, layers, mips);
     }
     @Override public GpuTextureView createTextureView(GpuTexture texture) { return createTextureView(texture, 0, texture.getMipLevels()); }
@@ -288,6 +314,8 @@ public final class VkLibraryDevice implements GpuDeviceBackend {
     @Override public synchronized void close() {
         if (closed) return; closed = true;
         commandEncoder.destroy();
+        releaseWrappedTextures();
+        if (INSTANCE == this) INSTANCE = null;
         clearPipelineCache();
         completePending();
         descriptorCache.destroy();

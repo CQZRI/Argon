@@ -10,6 +10,8 @@ import java.nio.LongBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 
@@ -39,10 +41,10 @@ final class VkLibraryDescriptorCache {
     private final List<Long> pools = new ArrayList<>();
     private final Map<Key, CachedSet> sets = new HashMap<>();
     private final Map<Key, Long> bufferViews = new HashMap<>();
-    private final Map<Long, List<Key>> byResource = new HashMap<>();
+    private final Map<Long, Set<Key>> byResource = new HashMap<>();
     private int poolIndex;
 
-    private record CachedSet(long set, long pool) {}
+    private record CachedSet(long set, long pool, long[] resources) {}
 
     VkLibraryDescriptorCache(VkLibraryVulkanContext context, VkLibraryDevice device) {
         this.context = context;
@@ -52,13 +54,11 @@ final class VkLibraryDescriptorCache {
     /** Identity of a cached object: the layout or format it was built for, plus the resources in it. */
     static final class Key {
         private final long owner;
-        private final long[] values;
-        private final int hash;
+        final long[] values;
 
         Key(long owner, long[] values) {
             this.owner = owner;
             this.values = values;
-            this.hash = 31 * Long.hashCode(owner) + Arrays.hashCode(values);
         }
 
         @Override public boolean equals(Object other) {
@@ -67,7 +67,7 @@ final class VkLibraryDescriptorCache {
             return owner == key.owner && Arrays.equals(values, key.values);
         }
 
-        @Override public int hashCode() { return hash; }
+        @Override public int hashCode() { return 31 * Long.hashCode(owner) + Arrays.hashCode(values); }
     }
 
     /** Returns the set cached for {@code key}, or {@code 0} when there is none. */
@@ -76,31 +76,42 @@ final class VkLibraryDescriptorCache {
         return cached == null ? 0L : cached.set();
     }
 
-    /**
-     * Allocates a set for {@code layout} and caches it under {@code key}. Every resource handle the
-     * set references is registered so destroying that resource retires exactly this entry.
-     */
-    long allocateAndStore(Key key, long layout, long[] resourceHandles) {
-        VkLibraryFrameStats.descriptorSetAllocated();
-        if (pools.isEmpty()) pools.add(createPool());
+    /** The pass mutates its lookup probe on every draw. Only a snapshot may enter the maps. */
+    long allocateAndStore(Key probe, List<VkLibraryRenderPipeline.Entry> entries) {
+        Key key = new Key(probe.owner, probe.values.clone());
+        long[] resources = new long[entries.size() * 2];
+        int count = 0;
+        for (int i = 0; i < entries.size(); i++) {
+            resources[count++] = key.values[i * 3];
+            if (entries.get(i).type() == VkLibraryRenderPipeline.EntryType.SAMPLED_IMAGE) {
+                resources[count++] = key.values[i * 3 + 1];
+            }
+        }
         try (MemoryStack stack = stackPush()) {
+            VkDescriptorSetAllocateInfo allocation = VkDescriptorSetAllocateInfo.calloc(stack)
+                    .sType$Default().pSetLayouts(stack.longs(key.owner));
+            LongBuffer out = stack.mallocLong(1);
+            // Do not grow without bound if even a fresh pool cannot satisfy this layout.
             while (true) {
-                VkDescriptorSetAllocateInfo allocation = VkDescriptorSetAllocateInfo.calloc(stack)
-                        .sType$Default().descriptorPool(pools.get(poolIndex))
-                        .pSetLayouts(stack.longs(layout));
-                LongBuffer out = stack.mallocLong(1);
-                int result = vkAllocateDescriptorSets(context.device(), allocation, out);
+                boolean fresh = poolIndex == pools.size();
+                if (fresh) pools.add(createPool());
+                long pool = pools.get(poolIndex);
+                int result = vkAllocateDescriptorSets(context.device(), allocation.descriptorPool(pool), out);
                 if (result == VK_SUCCESS) {
                     long set = out.get(0);
-                    sets.put(key, new CachedSet(set, pools.get(poolIndex)));
-                    for (long handle : resourceHandles) registerResource(handle, key);
+                    sets.put(key, new CachedSet(set, pool, resources));
+                    for (int i = 0; i < count; i++) registerResource(resources[i], key);
+                    VkLibraryFrameStats.descriptorSetAllocated();
                     return set;
                 }
-                if (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL) {
+                if (fresh) {
+                    pools.remove(poolIndex);
+                    vkDestroyDescriptorPool(context.device(), pool, null);
+                }
+                if (fresh || (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL)) {
                     throw new IllegalStateException("vkAllocateDescriptorSets failed with VkResult " + result);
                 }
                 poolIndex++;
-                if (poolIndex == pools.size()) pools.add(createPool());
             }
         }
     }
@@ -123,7 +134,7 @@ final class VkLibraryDescriptorCache {
     }
 
     private void registerResource(long handle, Key key) {
-        byResource.computeIfAbsent(handle, ignored -> new ArrayList<>(4)).add(key);
+        byResource.computeIfAbsent(handle, ignored -> new HashSet<>(4)).add(key);
     }
 
     /**
@@ -132,14 +143,22 @@ final class VkLibraryDescriptorCache {
      * Vulkan objects are released once the submissions that used them have completed.
      */
     void invalidate(long handle) {
-        List<Key> keys = byResource.remove(handle);
+        Set<Key> keys = byResource.remove(handle);
         if (keys == null) return;
         VkLibraryFrameStats.descriptorCacheInvalidated();
         List<CachedSet> staleSets = new ArrayList<>(keys.size());
         List<Long> staleViews = new ArrayList<>(0);
         for (Key key : keys) {
             CachedSet set = sets.remove(key);
-            if (set != null) staleSets.add(set);
+            if (set != null) {
+                staleSets.add(set);
+                // Shared samplers and uniform buffers may outlive thousands of temporary views.
+                for (long resource : set.resources()) {
+                    if (resource == 0L || resource == handle) continue;
+                    Set<Key> siblings = byResource.get(resource);
+                    if (siblings != null && siblings.remove(key) && siblings.isEmpty()) byResource.remove(resource);
+                }
+            }
             Long view = bufferViews.remove(key);
             if (view != null) staleViews.add(view);
         }
@@ -147,10 +166,13 @@ final class VkLibraryDescriptorCache {
         device.defer(() -> {
             for (Long view : staleViews) vkDestroyBufferView(context.device(), view, null);
             try (MemoryStack stack = stackPush()) {
+                LongBuffer single = stack.mallocLong(1);
                 for (CachedSet set : staleSets) {
-                    check(vkFreeDescriptorSets(context.device(), set.pool(), stack.longs(set.set())),
+                    check(vkFreeDescriptorSets(context.device(), set.pool(), single.put(0, set.set())),
                             "vkFreeDescriptorSets");
                 }
+                // Retry previously full pools only after their sets have actually been freed.
+                if (!staleSets.isEmpty()) poolIndex = 0;
             }
         });
     }
@@ -160,7 +182,7 @@ final class VkLibraryDescriptorCache {
      * handles can be reused by new pipelines, which would let a stale entry alias a fresh layout.
      */
     void invalidateAll() {
-        if (sets.isEmpty() && bufferViews.isEmpty()) return;
+        if (pools.isEmpty() && bufferViews.isEmpty()) return;
         VkLibraryFrameStats.descriptorCacheInvalidated();
         long[] staleViews = bufferViews.values().stream().mapToLong(Long::longValue).toArray();
         long[] stalePools = pools.stream().mapToLong(Long::longValue).toArray();

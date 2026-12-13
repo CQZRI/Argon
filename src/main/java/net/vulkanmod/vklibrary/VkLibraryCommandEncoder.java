@@ -12,9 +12,6 @@ import org.lwjgl.vulkan.*;
 
 import java.nio.ByteBuffer;
 import java.nio.LongBuffer;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Map;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.system.MemoryUtil.NULL;
@@ -35,15 +32,13 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
     private boolean renderPassOpen;
     private long waitSemaphore;
     private long signalSemaphore;
-    private int waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     private VkLibraryRenderPass activeRenderPass;
     private long recordingSerial = 1;
     private long completedSerial;
     private boolean destroyed;
     private long readbackScratch;
     private int readbackScratchBytes;
-    private final List<AutoCloseable> pendingUploads = new ArrayList<>();
-    private static final java.util.concurrent.atomic.AtomicInteger VKMOD$SUBMIT_COUNT = new java.util.concurrent.atomic.AtomicInteger();
+    private int diagnosticSubmits;
 
     private static final class SubmitSlot {
         final VkCommandBuffer commandBuffer;
@@ -115,13 +110,8 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
     VkCommandBuffer commandBuffer() { return commandBuffer; }
     VkLibraryDevice device() { return device; }
     void waitFor(long semaphore) {
-        waitFor(semaphore, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-    }
-
-    void waitFor(long semaphore, int stage) {
         if (waitSemaphore != NULL) throw new IllegalStateException("Only one surface acquire is supported per submit");
         waitSemaphore = semaphore;
-        waitStage = stage;
     }
 
     void signal(long semaphore) {
@@ -131,30 +121,29 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
 
     @Override public void submit() {
         if (destroyed) throw new IllegalStateException("VkLibrary command encoder is destroyed");
-        int vkmod$submit = VKMOD$SUBMIT_COUNT.incrementAndGet();
-        boolean vkmod$log = vkmod$submit <= 12;
-        if (vkmod$log) System.getLogger(VkLibraryCommandEncoder.class.getName()).log(System.Logger.Level.INFO,
-                "[vkdiag] submit#" + vkmod$submit + " enter slot=" + slotIndex + " passOpen=" + renderPassOpen);
+        boolean logSubmit = diagnosticSubmits < 12 && net.vulkanmod.vulkan.VkOptions.probes();
+        if (logSubmit) {
+            diagnosticSubmits++;
+            System.getLogger(VkLibraryCommandEncoder.class.getName()).log(System.Logger.Level.INFO,
+                    "[vkdiag] submit#" + diagnosticSubmits + " enter slot=" + slotIndex + " passOpen=" + renderPassOpen);
+        }
         if (renderPassOpen) submitRenderPass();
         check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer");
         try (MemoryStack stack = stackPush()) {
             VkSubmitInfo submit = VkSubmitInfo.calloc(stack).sType$Default().pCommandBuffers(stack.pointers(commandBuffer));
-            if (waitSemaphore != NULL) {
-                submit.waitSemaphoreCount(1).pWaitSemaphores(stack.longs(waitSemaphore));
-                submit.pWaitDstStageMask(stack.ints(waitStage));
+            long acquire = context.isShared()
+                    ? net.vulkanmod.vulkan.Renderer.getInstance().takeAcquireSemaphore() : waitSemaphore;
+            if (acquire != NULL) {
+                submit.waitSemaphoreCount(1).pWaitSemaphores(stack.longs(acquire));
+                submit.pWaitDstStageMask(stack.ints(context.isShared()
+                        ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT));
             }
             if (signalSemaphore != NULL) submit.pSignalSemaphores(stack.longs(signalSemaphore));
             check(vkQueueSubmit(context.graphicsQueue(), submit, slot.fence), "vkQueueSubmit");
         }
         VkLibraryFrameStats.workSubmitted();
-        if (vkmod$log) System.getLogger(VkLibraryCommandEncoder.class.getName()).log(System.Logger.Level.INFO,
-                "[vkdiag] submit#" + vkmod$submit + " queued");
-        if (!pendingUploads.isEmpty()) {
-            for (AutoCloseable resource : pendingUploads) {
-                device.defer(resource);
-            }
-            pendingUploads.clear();
-        }
+        if (logSubmit) System.getLogger(VkLibraryCommandEncoder.class.getName()).log(System.Logger.Level.INFO,
+                "[vkdiag] submit#" + diagnosticSubmits + " queued");
         slot.batch = device.detachSubmitBatch(transientMemory.retire());
         slot.serial = recordingSerial++;
         slot.inFlight = true;
@@ -215,8 +204,8 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
     @Override public TransientMemory transientMemory() { return transientMemory; }
     @Override public RenderPassBackend createRenderPass(RenderPassDescriptor descriptor) {
         if (renderPassOpen) throw new IllegalStateException("A render pass is already open");
-        renderPassOpen = true;
         activeRenderPass = new VkLibraryRenderPass(this, descriptor);
+        renderPassOpen = true;
         return activeRenderPass;
     }
     @Override public void submitRenderPass() {
@@ -249,15 +238,25 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
         }
     }
 
-    /** 主目标（渲染器持有的图像）的清屏由渲染器负责，接口层不参与。 */
-    private static boolean vkmod$isRendererTarget(GpuTexture texture) {
-        if (texture instanceof net.vulkanmod.render.engine.VkGpuTexture) return true;
-        return texture instanceof VkLibraryGpuTexture mali && mali.isExternal();
+    // External attachments can lack TRANSFER_DST usage. Clear them with a load op
+    // on their existing view; the shared renderer no longer starts an empty main pass.
+    private void clearExternal(VkLibraryGpuTexture target, Vector4fc color, double depth) {
+        GpuTextureView view = device.viewFor(target);
+        RenderPassDescriptor pass = RenderPassDescriptor.create(() -> "VkLibrary shared clear")
+                .withRenderArea(new RenderPass.RenderArea(0, 0, target.getWidth(0), target.getHeight(0)));
+        if (color != null) pass.withColorAttachment(view, java.util.Optional.of(color));
+        else pass.withDepthAttachment(view, java.util.OptionalDouble.of(depth));
+        createRenderPass(pass);
+        submitRenderPass();
     }
 
     @Override public void clearColorTexture(GpuTexture gpuTexture, Vector4fc color) {
-        if (vkmod$isRendererTarget(gpuTexture)) return;
-        VkLibraryGpuTexture texture = texture(gpuTexture); transition(texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkLibraryGpuTexture texture = texture(gpuTexture);
+        if (texture.isExternal()) {
+            clearExternal(texture, color, 0);
+            return;
+        }
+        transition(texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         try (MemoryStack stack = stackPush()) {
             VkClearColorValue clear = VkClearColorValue.calloc(stack).float32(stack.floats(color.x(), color.y(), color.z(), color.w()));
             VkImageSubresourceRange range = VkImageSubresourceRange.calloc(stack).aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
@@ -267,20 +266,18 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
         restoreSampledLayout(texture);
     }
     @Override public void clearColorAndDepthTextures(GpuTexture color, Vector4fc value, GpuTexture depth, double depthValue) {
-        if (vkmod$isRendererTarget(color) || (depth != null && vkmod$isRendererTarget(depth))) return;
-        clearColorTexture(color, value); clearDepthTexture(depth, depthValue);
+        clearColorTexture(color, value);
+        if (depth != null) clearDepthTexture(depth, depthValue);
     }
     @Override public void clearColorAndDepthTextures(GpuTexture color, Vector4fc value, GpuTexture depth, double depthValue, int x, int y, int width, int height) {
-        if (vkmod$isRendererTarget(color) || (depth != null && vkmod$isRendererTarget(depth))) return;
         VkLibraryGpuTexture colorTexture = texture(color);
         VkLibraryGpuTexture depthTexture = texture(depth);
         if (width <= 0 || height <= 0) return;
         if (x < 0 || y < 0 || x + width > color.getWidth(0) || y + height > color.getHeight(0)) {
             throw new IllegalArgumentException("Clear rectangle exceeds texture bounds");
         }
-        GpuTextureView colorView = device.createTextureView(color);
-        GpuTextureView depthView = device.createTextureView(depth);
-        try {
+        try (GpuTextureView colorView = device.createTextureView(colorTexture);
+             GpuTextureView depthView = device.createTextureView(depthTexture)) {
             RenderPassDescriptor descriptor = RenderPassDescriptor.create(() -> "VkLibrary partial color/depth clear")
                     .withColorAttachment(colorView)
                     .withDepthAttachment(depthView)
@@ -304,14 +301,15 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
             } finally {
                 submitRenderPass();
             }
-        } finally {
-            depthView.close();
-            colorView.close();
         }
     }
     @Override public void clearDepthTexture(GpuTexture gpuTexture, double value) {
-        if (vkmod$isRendererTarget(gpuTexture)) return;
-        VkLibraryGpuTexture texture = texture(gpuTexture); transition(texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkLibraryGpuTexture texture = texture(gpuTexture);
+        if (texture.isExternal()) {
+            clearExternal(texture, null, value);
+            return;
+        }
+        transition(texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         try (MemoryStack stack = stackPush()) {
             VkClearDepthStencilValue clear = VkClearDepthStencilValue.calloc(stack).depth((float)value).stencil(0);
             VkImageSubresourceRange range = VkImageSubresourceRange.calloc(stack).aspectMask(VkLibraryVk.aspect(texture.getFormat()))
@@ -346,15 +344,32 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
         }
     }
     @Override public void writeToTexture(GpuTexture target, ByteBuffer source, int mip, int layer, int x, int y, int width, int height) {
-        VkLibraryGpuBuffer staging = new VkLibraryGpuBuffer(device, GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_COPY_SRC, source.remaining());
-        staging.write(0, source);
-        copyBufferToTexture(staging.slice(), 0, 0, width, height, target, x, y, width, height, mip, layer);
-        // 暂存缓冲必须活到本 encoder 提交完成，不能挂到 device 全局队列（会被别的 encoder 的提交提前回收）
-        pendingUploads.add(staging);
+        checkTextureRegion(target, mip, layer, x, y, width, height);
+        int blockSize = target.getFormat().blockSize();
+        long bytes = Math.multiplyExact((long) width * height, blockSize);
+        if (bytes > source.remaining()) throw new IllegalArgumentException("Texture upload source is too small");
+        // The mapped arena belongs to this submit slot and is recycled only after its fence.
+        // Align to both four bytes and the texel size, including RGB formats (3/6/12 bytes).
+        int alignment = blockSize;
+        while ((alignment & 3) != 0) alignment += blockSize;
+        ByteBuffer pixels = bytes == source.remaining() ? source : source.slice(source.position(), (int) bytes);
+        GpuBufferSlice staging = transientMemory.uploadStaging(pixels, alignment);
+        copyBufferToTexture(staging, 0, 0, width, height, target, x, y, width, height, mip, layer);
     }
     @Override public void copyBufferToTexture(GpuBufferSlice source, int rowOffset, int imageOffset, int rowLength, int imageHeight, GpuTexture target, int x, int y, int width, int height, int mip, int layer) {
-        VkLibraryGpuTexture texture = texture(target); transition(texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        long offset = source.offset() + (long)(rowOffset + imageOffset * rowLength) * target.getFormat().blockSize();
+        checkTextureRegion(target, mip, layer, x, y, width, height);
+        int stride = rowLength == 0 ? width : rowLength;
+        if (rowOffset < 0 || imageOffset < 0 || rowOffset > stride - (long) width
+                || (imageHeight != 0 && imageOffset > imageHeight - (long) height)) {
+            throw new IllegalArgumentException("Upload rectangle exceeds buffer image extent");
+        }
+        int blockSize = target.getFormat().blockSize();
+        long first = (long) imageOffset * stride + rowOffset;
+        long end = first + (long) (height - 1) * stride + width;
+        if (end > source.length() / blockSize) throw new IllegalArgumentException("Upload exceeds source slice");
+        long offset = Math.addExact(source.offset(), first * blockSize);
+        VkLibraryGpuTexture texture = texture(target);
+        transition(texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         try (MemoryStack stack = stackPush()) {
             VkBufferImageCopy.Buffer copy = VkBufferImageCopy.calloc(1, stack).bufferOffset(offset)
                     .bufferRowLength(rowLength).bufferImageHeight(imageHeight);
@@ -370,7 +385,13 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
         copyTextureToBuffer(source, target, offset, callback, mip, 0, 0, source.getWidth(mip), source.getHeight(mip));
     }
     @Override public void copyTextureToBuffer(GpuTexture source, GpuBuffer target, long offset, Runnable callback, int mip, int x, int y, int width, int height) {
-        VkLibraryGpuTexture texture = texture(source); transition(texture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        checkTextureRegion(source, mip, 0, x, y, width, height);
+        long bytes = Math.multiplyExact((long) width * height, source.getFormat().blockSize());
+        if (offset < 0 || offset > target.size() - bytes) {
+            throw new IllegalArgumentException("Texture readback exceeds destination buffer");
+        }
+        VkLibraryGpuTexture texture = texture(source);
+        transition(texture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         try (MemoryStack stack = stackPush()) {
             VkBufferImageCopy.Buffer copy = VkBufferImageCopy.calloc(1, stack).bufferOffset(offset);
             copy.imageSubresource().aspectMask(VkLibraryVk.aspect(source.getFormat())).mipLevel(mip).baseArrayLayer(0).layerCount(1);
@@ -418,17 +439,18 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
         vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ((VkLibraryQueryPool)pool).handle(), index);
     }
 
+    private static void checkTextureRegion(GpuTexture texture, int mip, int layer, int x, int y, int width, int height) {
+        if (mip < 0 || mip >= texture.getMipLevels() || layer < 0 || layer >= texture.getDepthOrLayers()
+                || x < 0 || y < 0 || width <= 0 || height <= 0
+                || x > texture.getWidth(mip) - width || y > texture.getHeight(mip) - height) {
+            throw new IllegalArgumentException("Copy region exceeds texture bounds");
+        }
+    }
+
     private static VkLibraryGpuBuffer buffer(GpuBufferSlice slice) { return (VkLibraryGpuBuffer)slice.buffer(); }
-    private final Map<GpuTexture, VkLibraryGpuTexture> wrappedTextures = new java.util.IdentityHashMap<>();
 
     private VkLibraryGpuTexture texture(GpuTexture texture) {
-        if (texture instanceof VkLibraryGpuTexture mali) return mali;
-        if (texture instanceof net.vulkanmod.render.engine.VkGpuTexture vk) {
-            return wrappedTextures.computeIfAbsent(texture, key -> {
-                net.vulkanmod.vulkan.texture.VulkanImage image = vk.getVulkanImage();
-                return VkLibraryGpuTexture.wrap(device, vk, image.getId(), image::getCurrentLayout);
-            });
-        }
+        if (device.wrapVulkanTexture(texture) instanceof VkLibraryGpuTexture wrapped) return wrapped;
         throw new ClassCastException("Unsupported texture type for VkLibrary encoder: " + texture.getClass().getName());
     }
 
@@ -521,7 +543,6 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
         return access == 0 ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT : access;
     }
 
-    @Override
     public void clearStencilTexture(com.mojang.blaze3d.textures.GpuTexture texture, int value) {
         throw new UnsupportedOperationException();
     }

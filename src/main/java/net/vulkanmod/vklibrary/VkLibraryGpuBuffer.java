@@ -24,10 +24,9 @@ final class VkLibraryGpuBuffer extends GpuBuffer {
     private final long buffer;
     private final long memory;
     private int mappingCount;
-    // Physical base of the mapping such that address of buffer position x = mappedPhysicalBase + x.
-    // Zero when the buffer is not mapped. Volatile so the render-thread draw path can read it without
-    // a lock: map() and unmap() are synchronized but drawIndexedIndirect runs on the same thread.
-    volatile long mappedPhysicalBase;
+    private long mappedAddress;
+    private long mappedOffset;
+    private long mappedLength;
     private boolean closed;
 
     VkLibraryGpuBuffer(VkLibraryDevice device, int usage, long size) {
@@ -80,12 +79,11 @@ final class VkLibraryGpuBuffer extends GpuBuffer {
     synchronized void write(long offset, ByteBuffer source) {
         if (closed) throw new IllegalStateException("Buffer is closed");
         if ((usage() & USAGE_MAP_WRITE) == 0) throw new IllegalStateException("Buffer is not host writable");
-        if (offset < 0 || offset + source.remaining() > size()) throw new IllegalArgumentException("Write exceeds buffer");
-        try (MemoryStack stack = stackPush()) {
-            PointerBuffer pointer = stack.mallocPointer(1);
-            check(vkMapMemory(context.device(), memory, offset, source.remaining(), 0, pointer), "vkMapMemory(write)");
-            MemoryUtil.memCopy(MemoryUtil.memAddress(source) + source.position(), pointer.get(0), source.remaining());
-            vkUnmapMemory(context.device(), memory);
+        int length = source.remaining();
+        if (offset < 0 || offset > size() - length) throw new IllegalArgumentException("Write exceeds buffer");
+        if (length == 0) return;
+        try (GpuBufferSlice.MappedView mapping = map(offset, length, false, true)) {
+            mapping.data().put(0, source, source.position(), length);
         }
     }
 
@@ -94,14 +92,16 @@ final class VkLibraryGpuBuffer extends GpuBuffer {
         if (!read && !write) throw new IllegalArgumentException("At least read or write must be requested");
         if (read && (usage() & USAGE_MAP_READ) == 0) throw new IllegalStateException("Buffer is not readable");
         if (write && (usage() & USAGE_MAP_WRITE) == 0) throw new IllegalStateException("Buffer is not writable");
-        if (offset < 0 || length < 0 || offset + length > size()) throw new IllegalArgumentException("Invalid mapped range");
+        if (offset < 0 || length <= 0 || offset > size() - length) throw new IllegalArgumentException("Invalid mapped range");
         if (length > Integer.MAX_VALUE) throw new IllegalArgumentException("Mappings larger than 2 GiB are unsupported");
         if (mappingCount != 0) throw new IllegalStateException("Concurrent mappings of one buffer are unsupported");
         try (MemoryStack stack = stackPush()) {
             PointerBuffer pointer = stack.mallocPointer(1);
             check(vkMapMemory(context.device(), memory, offset, length, 0, pointer), "vkMapMemory");
             mappingCount = 1;
-            mappedPhysicalBase = pointer.get(0) - offset;
+            mappedAddress = pointer.get(0);
+            mappedOffset = offset;
+            mappedLength = length;
             ByteBuffer data = MemoryUtil.memByteBuffer(pointer.get(0), (int)length);
             AtomicBoolean released = new AtomicBoolean();
             return new GpuBufferSlice.MappedView(new GpuBufferSlice(this, offset, length), data, () -> {
@@ -110,9 +110,20 @@ final class VkLibraryGpuBuffer extends GpuBuffer {
         }
     }
 
+    // A mapped subrange may not cover the indirect parameters. Keep unmap out of the copy.
+    synchronized long copyMapped(long offset, long bytes, VkLibraryCommandEncoder encoder) {
+        long relative = offset - mappedOffset;
+        if (mappingCount == 0 || relative < 0 || bytes <= 0 || bytes > Integer.MAX_VALUE || relative > mappedLength - bytes) {
+            return 0L;
+        }
+        long destination = encoder.readbackScratch((int) bytes);
+        MemoryUtil.memCopy(mappedAddress + relative, destination, bytes);
+        return destination;
+    }
+
     private synchronized void unmap() {
         if (mappingCount == 0) return;
-        mappedPhysicalBase = 0;
+        mappedAddress = mappedOffset = mappedLength = 0;
         vkUnmapMemory(context.device(), memory);
         mappingCount = 0;
     }

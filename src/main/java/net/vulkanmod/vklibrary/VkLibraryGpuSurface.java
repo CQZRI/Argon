@@ -2,6 +2,9 @@ package net.vulkanmod.vklibrary;
 
 import com.mojang.blaze3d.systems.*;
 import com.mojang.blaze3d.textures.GpuTextureView;
+import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.framebuffer.SwapChain;
+import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.*;
 
@@ -32,11 +35,11 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
     private long swapchain;
     private long[] images = new long[0];
     private int[] imageLayouts = new int[0];
-    private int swapchainFormat = 0;
     private long[] presentSemaphores = new long[0];
     private int width;
     private int height;
     private int currentImage = NO_IMAGE;
+    private int configuredPresentMode;
     private boolean suboptimal;
     private boolean outOfDate;
     private boolean closed;
@@ -48,8 +51,14 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
         this.shared = device.context().isShared();
         context = device.context();
         surface = context.surface();
-        supportedPresentModes = Collections.unmodifiableSet(queryPresentModes());
-        createAcquireSemaphores();
+        // The shared renderer owns acquire/present synchronization. An offscreen
+        // renderer may not even have a VkSurfaceKHR to query.
+        if (shared && Renderer.getInstance().getSwapChain().vkmod$isOffscreen) {
+            supportedPresentModes = Set.copyOf(Renderer.getInstance().getSwapChain().supportedPresentModes());
+        } else {
+            supportedPresentModes = Collections.unmodifiableSet(queryPresentModes());
+        }
+        if (!shared) createAcquireSemaphores();
     }
 
     private static void check(int result, String operation) {
@@ -92,8 +101,11 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
 
     @Override
     public void configure(GpuSurface.Configuration configuration) throws SurfaceException {
-        if (shared) { net.vulkanmod.vulkan.Renderer.getInstance().getSwapChain().configure(configuration); return; }
         ensureOpen();
+        if (shared) {
+            Renderer.getInstance().getSwapChain().configure(configuration);
+            return;
+        }
         try (MemoryStack stack = stackPush()) {
             VkSurfaceCapabilitiesKHR capabilities = VkSurfaceCapabilitiesKHR.calloc(stack);
             check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(context.physicalDevice(), surface, capabilities),
@@ -110,15 +122,15 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
                         capabilities.minImageExtent().height(), capabilities.maxImageExtent().height());
             }
 
+            int presentMode = supportedPresentModes.contains(configuration.presentMode())
+                    ? toVk(configuration.presentMode()) : VK_PRESENT_MODE_FIFO_KHR;
+            if (swapchain != NULL && !suboptimal && !outOfDate && width == requestedWidth
+                    && height == requestedHeight && configuredPresentMode == presentMode) return;
             destroySwapchain();
 
             int[] format = chooseSurfaceFormat(stack);
-            this.swapchainFormat = format[0];
             int imageCount = Math.max(3, capabilities.minImageCount());
             if (capabilities.maxImageCount() > 0) imageCount = Math.min(imageCount, capabilities.maxImageCount());
-            int presentMode = supportedPresentModes.contains(configuration.presentMode())
-                    ? toVk(configuration.presentMode()) : VK_PRESENT_MODE_FIFO_KHR;
-
             VkSwapchainCreateInfoKHR info = VkSwapchainCreateInfoKHR.calloc(stack).sType$Default()
                     .surface(surface).minImageCount(imageCount).imageFormat(format[0]).imageColorSpace(format[1])
                     .imageExtent(VkExtent2D.calloc(stack).set(requestedWidth, requestedHeight))
@@ -154,6 +166,7 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
             }
             width = requestedWidth;
             height = requestedHeight;
+            configuredPresentMode = presentMode;
             currentImage = NO_IMAGE;
             suboptimal = false;
             outOfDate = false;
@@ -204,15 +217,11 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
 
     @Override public boolean isSuboptimal() { return suboptimal; }
 
-    private static final java.util.concurrent.atomic.AtomicInteger VKMOD$FRAME_COUNT = new java.util.concurrent.atomic.AtomicInteger();
-
     @Override
     public void acquireNextTexture() throws SurfaceException {
         if (shared) {
-            int vkmod$n = VKMOD$FRAME_COUNT.incrementAndGet();
-            if (vkmod$n <= 8) System.getLogger(VkLibraryGpuSurface.class.getName()).log(System.Logger.Level.INFO, "[vkdiag] acquire#" + vkmod$n);
-            net.vulkanmod.vulkan.Renderer.getInstance().beginFrame();
-            if (vkmod$n <= 8) System.getLogger(VkLibraryGpuSurface.class.getName()).log(System.Logger.Level.INFO, "[vkdiag] acquire#" + vkmod$n + " beginFrame done");
+            ensureOpen();
+            Renderer.getInstance().beginSharedFrame();
             return;
         }
         ensureConfigured();
@@ -222,6 +231,9 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
             acquireSemaphoreIndex = (acquireSemaphoreIndex + 1) % acquireSemaphores.length;
             int result = vkAcquireNextImageKHR(context.device(), swapchain, 5_000_000_000L,
                     acquireSemaphores[acquireSemaphoreIndex], NULL, index);
+            if (result == VK_TIMEOUT || result == VK_NOT_READY) {
+                throw new SurfaceException("No swapchain image available before the acquire timeout");
+            }
             if (result == VK_ERROR_OUT_OF_DATE_KHR) {
                 suboptimal = outOfDate = true;
                 throw new SurfaceException("Swapchain became out of date while acquiring an image");
@@ -242,13 +254,8 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
         ensureConfigured();
         if (currentImage == NO_IMAGE) throw new IllegalStateException("No swapchain image has been acquired");
         VkLibraryCommandEncoder encoder = (VkLibraryCommandEncoder)backend;
-        encoder.waitFor(acquireSemaphores[acquireSemaphoreIndex], org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_TRANSFER_BIT);
+        encoder.waitFor(acquireSemaphores[acquireSemaphoreIndex]);
         VkLibraryGpuTexture source = (VkLibraryGpuTexture)sourceView.texture();
-        int sourceFormat = VkLibraryVk.format(source.getFormat());
-        if (sourceFormat != swapchainFormat && !supportsBlit(sourceFormat, swapchainFormat)) {
-            System.getLogger(VkLibraryGpuSurface.class.getName()).log(System.Logger.Level.WARNING,
-                    "[vkpresent] blit 格式可能不受支持: " + sourceFormat + " -> " + swapchainFormat);
-        }
         encoder.transition(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         long destination = images[currentImage];
         try (MemoryStack stack = stackPush()) {
@@ -290,13 +297,13 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
     @Override
     public void present() {
         if (shared) {
-            net.vulkanmod.vulkan.Renderer renderer = net.vulkanmod.vulkan.Renderer.getInstance();
-            renderer.endFrame();
-            GpuTextureView view = this.sharedPendingView;
-            this.sharedPendingView = null;
-            if (view != null) {
-                blitToSwapchain(view, renderer.vkmod$pendingImage());
+            Renderer renderer = Renderer.getInstance();
+            GpuTextureView view = sharedPendingView;
+            sharedPendingView = null;
+            if (view != null && Renderer.isRecording()) {
+                blitToSwapchain(renderer, view);
             }
+            renderer.endFrame();
             renderer.presentFrame();
             return;
         }
@@ -340,8 +347,12 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
 
     @Override
     public void close() {
-        if (shared) { return; }
         if (closed) return;
+        if (shared) {
+            sharedPendingView = null;
+            closed = true;
+            return;
+        }
         destroySwapchain();
         for (int i = 0; i < acquireSemaphores.length; i++) {
             if (acquireSemaphores[i] != NULL) {
@@ -352,77 +363,56 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
         closed = true;
     }
 
-    /** 把 MC 渲染完的纹理拷进离屏交换链当前图像，再由 C 层上屏。 */
-    private void blitToSwapchain(GpuTextureView view, int imageIndex) {
-        if (imageIndex < 0) return;
-        net.vulkanmod.vulkan.framebuffer.SwapChain swapChain =
-                net.vulkanmod.vulkan.Renderer.getInstance().getSwapChain();
-        if (imageIndex >= swapChain.getImages().size()) return;
-        net.vulkanmod.vulkan.texture.VulkanImage destination = swapChain.getImages().get(imageIndex);
+    /** Record before the frame's final layout transition and signal, on the same graphics queue. */
+    private void blitToSwapchain(Renderer renderer, GpuTextureView view) {
+        SwapChain swapChain = renderer.getSwapChain();
+        VulkanImage destination = swapChain.getColorAttachment();
         VkLibraryGpuTexture source = (VkLibraryGpuTexture) view.texture();
+        // MainTargetMixin wraps this very image. An overlapping self-blit is invalid.
+        if (source.handle() == destination.getId()) return;
 
+        int mip = view.baseMipLevel();
+        int width = Math.min(destination.width, view.getWidth(0));
+        int height = Math.min(destination.height, view.getHeight(0));
+        renderer.endRenderPass();
+        VkCommandBuffer command = Renderer.getCommandBuffer();
         try (MemoryStack stack = stackPush()) {
-            net.vulkanmod.vulkan.queue.CommandPool.CommandBuffer commandBuffer =
-                    net.vulkanmod.vulkan.device.DeviceManager.getGraphicsQueue().beginCommands();
-            VkCommandBuffer command = commandBuffer.getHandle();
-
-            barrier(stack, command, source.handle(), source.layout(),
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    0L, VK_ACCESS_TRANSFER_READ_BIT,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-
+            int layout = source.layout();
+            if (layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                throw new IllegalStateException("Cannot present an uninitialized source texture");
+            }
+            if (layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                transitionSource(stack, command, source.handle(), mip, layout, true);
+            }
             destination.transitionImageLayout(stack, command, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-
-            int width = Math.min(destination.width, source.getWidth(0));
-            int height = Math.min(destination.height, source.getHeight(0));
             VkImageBlit.Buffer region = VkImageBlit.calloc(1, stack);
-            region.srcSubresource().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0)
-                    .baseArrayLayer(0).layerCount(1);
-            region.srcOffsets(0).set(0, 0, 0);
+            region.srcSubresource().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(mip).layerCount(1);
             region.srcOffsets(1).set(width, height, 1);
-            region.dstSubresource().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0)
-                    .baseArrayLayer(0).layerCount(1);
+            region.dstSubresource().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).layerCount(1);
             region.dstOffsets(0).set(0, height, 0);
             region.dstOffsets(1).set(width, 0, 1);
             vkCmdBlitImage(command, source.handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     destination.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region, VK_FILTER_NEAREST);
-
-            barrier(stack, command, destination.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-
-            net.vulkanmod.vulkan.device.DeviceManager.getGraphicsQueue().submitCommands(commandBuffer);
-            net.vulkanmod.vulkan.Vulkan.waitIdle();
+            if (layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                transitionSource(stack, command, source.handle(), mip, layout, false);
+            }
         }
     }
 
-    private static void barrier(MemoryStack stack, VkCommandBuffer command, long image,
-                                int oldLayout, int newLayout, long srcAccess, long dstAccess,
-                                long srcStage, long dstStage) {
-        VkImageMemoryBarrier.Buffer barrier = VkImageMemoryBarrier.calloc(1, stack).sType$Default();
-        barrier.srcAccessMask((int) srcAccess).dstAccessMask((int) dstAccess);
-        barrier.oldLayout(oldLayout).newLayout(newLayout);
-        barrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
-        barrier.image(image);
-        barrier.subresourceRange().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0).levelCount(1)
-                .baseArrayLayer(0).layerCount(1);
-        vkCmdPipelineBarrier(command, (int) srcStage, (int) dstStage, 0, null, null, barrier);
-    }
-
-    private boolean supportsBlit(int sourceFormat, int destinationFormat) {
-        try (MemoryStack stack = stackPush()) {
-            org.lwjgl.vulkan.VkFormatProperties sourceProps = org.lwjgl.vulkan.VkFormatProperties.calloc(stack);
-            org.lwjgl.vulkan.VkFormatProperties destinationProps = org.lwjgl.vulkan.VkFormatProperties.calloc(stack);
-            org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceFormatProperties(
-                    context.physicalDevice(), sourceFormat, sourceProps);
-            org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceFormatProperties(
-                    context.physicalDevice(), destinationFormat, destinationProps);
-            boolean sourceOk = (sourceProps.optimalTilingFeatures()
-                    & org.lwjgl.vulkan.VK10.VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0;
-            boolean destinationOk = (destinationProps.optimalTilingFeatures()
-                    & org.lwjgl.vulkan.VK10.VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
-            return sourceOk && destinationOk;
-        }
+    private static void transitionSource(MemoryStack stack, VkCommandBuffer command, long image,
+                                         int mip, int originalLayout, boolean beforeCopy) {
+        VkImageMemoryBarrier.Buffer barrier = VkImageMemoryBarrier.calloc(1, stack).sType$Default()
+                .oldLayout(beforeCopy ? originalLayout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+                .newLayout(beforeCopy ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : originalLayout)
+                .srcAccessMask(beforeCopy ? VK_ACCESS_MEMORY_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT)
+                .dstAccessMask(beforeCopy ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .image(image);
+        barrier.subresourceRange().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(mip)
+                .levelCount(1).baseArrayLayer(0).layerCount(1);
+        vkCmdPipelineBarrier(command,
+                beforeCopy ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+                beforeCopy ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                0, null, null, barrier);
     }
 }

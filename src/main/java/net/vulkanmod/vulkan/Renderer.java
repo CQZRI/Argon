@@ -3,10 +3,8 @@ package net.vulkanmod.vulkan;
 import com.mojang.blaze3d.opengl.GlStateManager;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
-import net.minecraft.client.Minecraft;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.gl.VkGlFramebuffer;
-import net.vulkanmod.mixin.window.WindowAccessor;
 import net.vulkanmod.render.shader.PipelineManager;
 import net.vulkanmod.render.chunk.WorldRenderer;
 import net.vulkanmod.render.chunk.buffer.UploadManager;
@@ -19,19 +17,13 @@ import net.vulkanmod.vulkan.framebuffer.SwapChain;
 import net.vulkanmod.vulkan.memory.MemoryManager;
 import net.vulkanmod.vulkan.pass.DefaultMainPass;
 import net.vulkanmod.vulkan.pass.MainPass;
+import net.vulkanmod.vulkan.present.AndroidPresenter;
 import net.vulkanmod.vulkan.queue.CommandPool;
 import net.vulkanmod.vulkan.shader.GraphicsPipeline;
 import net.vulkanmod.vulkan.shader.Pipeline;
 import net.vulkanmod.vulkan.shader.PipelineState;
 import net.vulkanmod.vulkan.shader.Uniforms;
 import net.vulkanmod.vulkan.shader.layout.PushConstants;
-import net.vulkanmod.vulkan.texture.ImageUtil;
-import net.vulkanmod.vulkan.texture.VulkanImage;
-import org.lwjgl.system.MemoryUtil;
-
-import java.io.FileOutputStream;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import net.vulkanmod.vulkan.texture.VTextureSelector;
 import net.vulkanmod.vulkan.util.VUtil;
 import net.vulkanmod.vulkan.util.VkResult;
@@ -51,7 +43,6 @@ import static net.vulkanmod.vulkan.Vulkan.*;
 import static org.lwjgl.opengl.GL11.GL_COLOR_BUFFER_BIT;
 import static org.lwjgl.opengl.GL11.GL_DEPTH_BUFFER_BIT;
 import static org.lwjgl.system.MemoryStack.stackPush;
-import static org.lwjgl.vulkan.EXTDebugUtils.*;
 import static org.lwjgl.vulkan.KHRSurface.VK_ERROR_SURFACE_LOST_KHR;
 import static org.lwjgl.vulkan.KHRSwapchain.*;
 import static org.lwjgl.vulkan.VK10.*;
@@ -121,9 +112,10 @@ public class Renderer {
 
     private static int currentFrame = 0;
     private static int imageIndex = 0;
-    private static int lastReset = -1;
     private VkCommandBuffer currentCmdBuffer;
     private boolean recordingCmds = false;
+    private long pendingAcquireSemaphore;
+    private boolean sharedFrame;
     private int vkmod$pendingImage = -1;
     private boolean vkmod$hasPendingPresent = false;
     int recursion = 0;
@@ -208,9 +200,8 @@ public class Renderer {
     }
 
     private void createSyncObjects() {
-        // Render finished semaphore are signaled only after vkQueuePresentKHR has finished execution,
-        // only vkAcquireNextImageKHR can guarantee that, hence we need as many semaphores as swapchain images
-        int swapChainImages = swapChain.getImagesNum();
+        // WSI presentation waits on one semaphore per image. Local rotation uses only frame fences.
+        int swapChainImages = swapChain.vkmod$isOffscreen ? 0 : swapChain.getImagesNum();
         renderFinishedSemaphores = new ArrayList<>(swapChainImages);
 
         imageAvailableSemaphores = new ArrayList<>(framesNum);
@@ -229,23 +220,18 @@ public class Renderer {
             LongBuffer pFence = stack.mallocLong(1);
 
             for (int i = 0; i < framesNum; i++) {
-
-                if (vkCreateSemaphore(device, semaphoreInfo, null, pImageAvailableSemaphore) != VK_SUCCESS
-                    || vkCreateFence(device, fenceInfo, null, pFence) != VK_SUCCESS) {
-
-                    throw new RuntimeException("Failed to create synchronization objects for the frame: " + i);
+                if (!swapChain.vkmod$isOffscreen) {
+                    Vulkan.checkResult(vkCreateSemaphore(device, semaphoreInfo, null, pImageAvailableSemaphore),
+                            "Creating acquire semaphore");
+                    imageAvailableSemaphores.add(pImageAvailableSemaphore.get(0));
                 }
-
-                imageAvailableSemaphores.add(pImageAvailableSemaphore.get(0));
+                Vulkan.checkResult(vkCreateFence(device, fenceInfo, null, pFence), "Creating frame fence");
                 inFlightFences.add(pFence.get(0));
             }
 
-            for (int i = 0; i < swapChain.getImagesNum(); ++i) {
-                if (vkCreateSemaphore(device, semaphoreInfo, null, pRenderFinishedSemaphore) != VK_SUCCESS) {
-
-                    throw new RuntimeException("Failed to create synchronization objects for the image: " + i);
-                }
-
+            for (int i = 0; i < swapChainImages; ++i) {
+                Vulkan.checkResult(vkCreateSemaphore(device, semaphoreInfo, null, pRenderFinishedSemaphore),
+                        "Creating present semaphore");
                 renderFinishedSemaphores.add(pRenderFinishedSemaphore.get(0));
             }
         }
@@ -266,27 +252,25 @@ public class Renderer {
     private static int vkmod$frameCounter = 0;
     public static long vkmod$drawCalls = 0;
     public static long vkmod$realDraws = 0;
-    private static boolean vkmod$windowVulkanSet = false;
-    private static long vkmod$testPtr = 0L;
-    private static int vkmod$testW = 0;
-    private static int vkmod$testH = 0;
+    private boolean vkmod$windowVulkanSet;
     public static long vkmod$renderPasses = 0;
     public static int vkmod$vpW = 0;
     public static int vkmod$vpH = 0;
-    private static final int vkmod$dumpFrameTarget = net.vulkanmod.vulkan.debug.DebugDump.dumpFrameTarget();
-
-
-
-
-
-
-
-
-
+    private static final int vkmod$dumpFrameTarget = VkOptions.dumpFrame();
 
     public void beginFrame() {
+        beginFrame(false);
+    }
+
+    /** Blaze3D records the shared attachments itself, before the final renderer submission. */
+    public void beginSharedFrame() {
+        beginFrame(true);
+    }
+
+    private void beginFrame(boolean shared) {
         this.recursion++;
-        if (swapChain != null && swapChain.vkmod$isOffscreen && !vkmod$windowVulkanSet) {
+        if (swapChain != null && swapChain.vkmod$isOffscreen && !vkmod$windowVulkanSet
+                && net.vulkanmod.config.Platform.isAndroid() && net.vulkanmod.vulkan.jni.VkNativeBridge.isLoaded()) {
             try {
                 net.vulkanmod.vulkan.jni.VkNativeBridge.setWindowVulkan(
                         net.vulkanmod.vulkan.Vulkan.getInstanceAddress(),
@@ -297,7 +281,7 @@ public class Renderer {
             }
         }
         int vkmod$f = vkmod$frameCounter++;
-        if (this.recursion == 1 && (vkmod$f < 5 || (vkmod$f % 60) == 0)) {
+        if (this.recursion == 1 && (vkmod$f < 5 || (vkmod$f % 60) == 0) && VkOptions.probes()) {
             Initializer.LOGGER.info("Renderer.beginFrame #{} acquired={} images={}",
                                     vkmod$frameCounter, swapChain.isAcquired(), swapChain.getImagesNum());
         }
@@ -324,7 +308,8 @@ public class Renderer {
         p.pop();
         p.push("Frame_fence");
 
-        vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+        Vulkan.checkResult(vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX),
+                "Waiting for frame fence");
 
         p.pop();
         p.push("Begin_rendering");
@@ -338,9 +323,6 @@ public class Renderer {
         this.preInitFrame();
 
         resetDescriptors();
-
-        currentCmdBuffer = mainCommandBuffers.get(currentFrame);
-        vkResetCommandBuffer(currentCmdBuffer, 0);
 
         try (MemoryStack stack = stackPush()) {
             if (!swapChain.hasImages()) {
@@ -358,13 +340,12 @@ public class Renderer {
             int retries = 0;
 
             while (true) {
+                if (swapChain.vkmod$isOffscreen) {
+                    imageIndex = (imageIndex + 1) % swapChain.getImagesNum();
+                    break;
+                }
                 long semaphore = imageAvailableSemaphores.get(currentFrame);
-
                 if (net.vulkanmod.config.Platform.isAndroid() && swapChain.getId() == 0L) {
-                    if (swapChain.vkmod$isOffscreen) {
-                        imageIndex = (imageIndex + 1) % swapChain.getImagesNum();
-                        break;
-                    }
                     int cIndex = net.vulkanmod.vulkan.jni.VkNativeBridge.acquireNextImage(semaphore);
                     if (cIndex >= 0 && cIndex < swapChain.getImagesNum()) {
                         imageIndex = cIndex;
@@ -376,7 +357,8 @@ public class Renderer {
                     }
                     vkResult = VK_TIMEOUT;
                 } else {
-                    vkResult = vkAcquireNextImageKHR(device, swapChain.getId(), 0L,
+                    // A zero timeout returns VK_NOT_READY under normal presentation backpressure.
+                    vkResult = vkAcquireNextImageKHR(device, swapChain.getId(), 5_000_000_000L,
                                                      semaphore, VK_NULL_HANDLE, pImageIndex);
                 }
 
@@ -384,9 +366,7 @@ public class Renderer {
                     if (vkResult == VK_SUBOPTIMAL_KHR) {
                         swapChainUpdate = true;
                     }
-                    if (!net.vulkanmod.config.Platform.isAndroid()) {
-                        imageIndex = pImageIndex.get(0);
-                    }
+                    imageIndex = pImageIndex.get(0);
                     break;
                 }
 
@@ -402,7 +382,7 @@ public class Renderer {
 
                 Initializer.LOGGER.warn("vkAcquireNextImageKHR returned {}, recreating swapchain", VkResult.decode(vkResult));
 
-                if (!eglConflictLogged) {
+                if (!eglConflictLogged && VkOptions.probes() && net.vulkanmod.vulkan.jni.VkNativeBridge.isLoaded()) {
                     eglConflictLogged = true;
                     Initializer.LOGGER.info("EGL conflict check:\n{}",
                                             net.vulkanmod.vulkan.jni.VkNativeBridge.probeEglConflict());
@@ -428,11 +408,22 @@ public class Renderer {
                         + " (images=" + swapChain.getImagesNum() + ")");
             }
             swapChain.setAcquired(true);
-
+            // Offscreen images are rotated locally; no acquire operation signals a semaphore.
+            pendingAcquireSemaphore = swapChain.vkmod$isOffscreen ? VK_NULL_HANDLE : imageAvailableSemaphores.get(currentFrame);
+            currentCmdBuffer = mainCommandBuffers.get(currentFrame);
+            Vulkan.checkResult(vkResetCommandBuffer(currentCmdBuffer, 0), "Resetting frame command buffer");
+            sharedFrame = shared;
             this.beginMainRenderPass(stack);
         }
 
         p.pop();
+    }
+
+    /** The first graphics submission using this image consumes its acquire signal exactly once. */
+    public long takeAcquireSemaphore() {
+        long semaphore = pendingAcquireSemaphore;
+        pendingAcquireSemaphore = VK_NULL_HANDLE;
+        return semaphore;
     }
 
     private void beginMainRenderPass(MemoryStack stack) {
@@ -448,9 +439,11 @@ public class Renderer {
         }
 
         recordingCmds = true;
-        mainPass.begin(commandBuffer, stack);
-
-        resetDynamicState(commandBuffer);
+        // An empty DONT_CARE pass would discard the image already drawn by VkLibrary.
+        if (!sharedFrame) {
+            mainPass.begin(commandBuffer, stack);
+            resetDynamicState(commandBuffer);
+        }
     }
 
     public void endFrame() {
@@ -479,55 +472,38 @@ public class Renderer {
         p.push("Post_rendering");
     }
 
+    private VkSubmitInfo frameSubmitInfo(MemoryStack stack) {
+        VkSubmitInfo submit = VkSubmitInfo.calloc(stack).sType$Default().pCommandBuffers(stack.pointers(currentCmdBuffer));
+        int uploads = Synchronization.INSTANCE.getWaitSemaphoreCount();
+        long acquire = takeAcquireSemaphore();
+        int count = uploads + (acquire != VK_NULL_HANDLE ? 1 : 0);
+        if (count == 0) return submit;
+
+        LongBuffer waits = stack.mallocLong(count);
+        IntBuffer stages = stack.mallocInt(count);
+        Synchronization.INSTANCE.getWaitSemaphores(waits);
+        for (int i = 0; i < uploads; i++) stages.put(i, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+        if (acquire != VK_NULL_HANDLE) {
+            waits.put(uploads, acquire);
+            stages.put(uploads, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
+        }
+        return submit.pWaitSemaphores(waits.position(0)).waitSemaphoreCount(count).pWaitDstStageMask(stages);
+    }
+
+    private void submitWithFrameFence(VkSubmitInfo submit) {
+        long fence = inFlightFences.get(currentFrame);
+        Vulkan.checkResult(vkResetFences(device, fence), "Resetting frame fence");
+        Vulkan.checkResult(vkQueueSubmit(DeviceManager.getGraphicsQueue().vkQueue(), submit, fence), "Submitting frame");
+    }
+
     private void submitFrame() {
         try (MemoryStack stack = stackPush()) {
-            int vkResult;
-
-            VkSubmitInfo submitInfo = VkSubmitInfo.calloc(stack);
-            submitInfo.sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
-
-            // Submitted commands waited before main command buffer
-            int waitSemaphoreCount = Synchronization.INSTANCE.getWaitSemaphoreCount();
-            int totalWaitSemaphores = waitSemaphoreCount;
-
-            // Swapchain has an acquired image,
-            // the corresponding acquire operation has to be waited before running this command buffer
-            if (swapChain.isAcquired()) {
-                totalWaitSemaphores += 1;
-            }
-
-            LongBuffer waitSemaphores = stack.mallocLong(totalWaitSemaphores);
-            IntBuffer waitDstStageMask = stack.mallocInt(totalWaitSemaphores);
-
-            Synchronization.INSTANCE.getWaitSemaphores(waitSemaphores);
-
-            for (int i = 0; i < waitSemaphoreCount; i++) {
-                waitDstStageMask.put(i, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-            }
-
-            if (swapChain.isAcquired()) {
-                waitSemaphores.put(totalWaitSemaphores - 1, imageAvailableSemaphores.get(currentFrame));
-                waitDstStageMask.put(totalWaitSemaphores - 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-            }
-
-            waitSemaphores.position(0);
-            waitSemaphores.limit(totalWaitSemaphores);
-
-            submitInfo.pWaitSemaphores(waitSemaphores);
-            submitInfo.waitSemaphoreCount(waitSemaphores.limit());
-            submitInfo.pWaitDstStageMask(waitDstStageMask);
-            submitInfo.pCommandBuffers(stack.pointers(currentCmdBuffer));
-
-            if (swapChain.isAcquired()) {
+            VkSubmitInfo submitInfo = frameSubmitInfo(stack);
+            if (swapChain.isAcquired() && !swapChain.vkmod$isOffscreen) {
                 submitInfo.pSignalSemaphores(stack.longs(renderFinishedSemaphores.get(imageIndex)));
             }
 
-            vkResetFences(device, inFlightFences.get(currentFrame));
-
-            if ((vkResult = vkQueueSubmit(DeviceManager.getGraphicsQueue().vkQueue(), submitInfo, inFlightFences.get(currentFrame))) != VK_SUCCESS) {
-                vkResetFences(device, inFlightFences.get(currentFrame));
-                throw new RuntimeException("Failed to submit draw command buffer: %s".formatted(VkResult.decode(vkResult)));
-            }
+            submitWithFrameFence(submitInfo);
 
             // Semaphore waited command buffers will be reset right after waiting this command buffer's fence
             Synchronization.INSTANCE.scheduleCbReset();
@@ -552,46 +528,33 @@ public class Renderer {
         try (MemoryStack stack = stackPush()) {
             int vkResult = VK_SUCCESS;
             if (swapChain.isAcquired()) {
-                if (vkmod$dumpFrameTarget > 0 && vkmod$frameCounter == vkmod$dumpFrameTarget) {
-                    net.vulkanmod.vulkan.debug.DebugDump.dumpFrame(swapChain, device, imageIndex, vkmod$drawCalls, vkmod$realDraws);
-                }
+                vkmod$dumpIfNeeded(imageIndex);
 
-                VkPresentInfoKHR presentInfo = VkPresentInfoKHR.calloc(stack);
-                presentInfo.sType(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
-
-                presentInfo.pWaitSemaphores(stack.longs(renderFinishedSemaphores.get(imageIndex)));
-
-                presentInfo.swapchainCount(1);
-                presentInfo.pSwapchains(stack.longs(swapChain.getId()));
-
-                presentInfo.pImageIndices(stack.ints(imageIndex));
-
-                boolean vkmod$cpuPresent = net.vulkanmod.vulkan.VkOptions.cpuPresent();
-                if (net.vulkanmod.config.Platform.isAndroid() && swapChain.getId() == 0L && !vkmod$cpuPresent) {
-                    // 先把画面零拷贝送到窗口，再归还交换链图像（C present 不显示，但负责图像生命周期）
-                    net.vulkanmod.vulkan.present.AndroidPresenter.blitPresent(swapChain, imageIndex);
-                    vkResult = swapChain.vkmod$isOffscreen
-                            ? VK_SUCCESS
-                            : net.vulkanmod.vulkan.jni.VkNativeBridge.presentImage(
-                                    imageIndex, renderFinishedSemaphores.get(imageIndex));
-                }
-
-                else if (vkmod$cpuPresent) {
-                    vkResult = net.vulkanmod.vulkan.present.AndroidPresenter.cpuPresent(swapChain, imageIndex)
-                            ? VK_SUCCESS : VK_ERROR_UNKNOWN;
+                if (swapChain.vkmod$isOffscreen) {
+                    if (VkOptions.cpuPresent()) {
+                        vkResult = AndroidPresenter.cpuPresent(swapChain, imageIndex) ? VK_SUCCESS : VK_ERROR_UNKNOWN;
+                    } else if (net.vulkanmod.config.Platform.isAndroid()) {
+                        AndroidPresenter.blitPresent(swapChain, imageIndex);
+                    }
                 } else if (net.vulkanmod.config.Platform.isAndroid() && swapChain.getId() == 0L) {
+                    AndroidPresenter.blitPresent(swapChain, imageIndex);
                     vkResult = net.vulkanmod.vulkan.jni.VkNativeBridge.presentImage(
                             imageIndex, renderFinishedSemaphores.get(imageIndex));
                 } else {
+                    VkPresentInfoKHR presentInfo = VkPresentInfoKHR.calloc(stack).sType$Default()
+                            .pWaitSemaphores(stack.longs(renderFinishedSemaphores.get(imageIndex)))
+                            .swapchainCount(1).pSwapchains(stack.longs(swapChain.getId()))
+                            .pImageIndices(stack.ints(imageIndex));
                     vkResult = vkQueuePresentKHR(DeviceManager.getPresentQueue().vkQueue(), presentInfo);
                 }
 
                 if (vkResult != VK_SUCCESS) {
                     Initializer.LOGGER.warn("vkQueuePresentKHR returned {}", VkResult.decode(vkResult));
                 } else if ((vkmod$frameCounter % 60) == 0) {
-                    Initializer.LOGGER.info("presented image {} curImg {} (acquired={}) draws={} real={} passes={} vp={}x{}",
-                            imageIndex, Renderer.getCurrentImage(), swapChain.isAcquired(), vkmod$drawCalls,
-                            vkmod$realDraws, vkmod$renderPasses, vkmod$vpW, vkmod$vpH);
+                    if (VkOptions.probes()) {
+                        Initializer.LOGGER.info("presented image {} draws={} real={} passes={} vp={}x{}",
+                                imageIndex, vkmod$drawCalls, vkmod$realDraws, vkmod$renderPasses, vkmod$vpW, vkmod$vpH);
+                    }
                     vkmod$drawCalls = 0;
                     vkmod$realDraws = 0;
                     vkmod$renderPasses = 0;
@@ -600,19 +563,15 @@ public class Renderer {
                 if (vkResult == VK_ERROR_SURFACE_LOST_KHR) {
                     surfaceLost = true;
                     swapChainUpdate = true;
-                    return;
-                } else if (vkResult == VK_ERROR_OUT_OF_DATE_KHR || vkResult == VK_SUBOPTIMAL_KHR || swapChainUpdate) {
+                } else if (vkResult == VK_ERROR_OUT_OF_DATE_KHR || vkResult == VK_SUBOPTIMAL_KHR) {
                     swapChainUpdate = true;
-                    return;
                 } else if (vkResult != VK_SUCCESS) {
                     throw new RuntimeException("Failed to present rendered frame: %s".formatted(VkResult.decode(vkResult)));
                 }
             }
         }
 
-        Vulkan.getStagingBuffers().endFrame(currentFrame);
-        currentFrame = (currentFrame + 1) % framesNum;
-        swapChain.setAcquired(false);
+        vkmod$completePresent();
     }
 
     public boolean vkmod$hasPendingPresent() {
@@ -644,45 +603,14 @@ public class Renderer {
             return;
 
         try (MemoryStack stack = stackPush()) {
-            int vkResult;
-
             this.endRenderPass(currentCmdBuffer);
-            vkEndCommandBuffer(currentCmdBuffer);
-
-            VkSubmitInfo submitInfo = VkSubmitInfo.calloc(stack);
-            submitInfo.sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
-
-            submitInfo.pCommandBuffers(stack.pointers(currentCmdBuffer));
-
-            int waitSemaphoreCount = Synchronization.INSTANCE.getWaitSemaphoreCount();
-
-            LongBuffer waitSemaphores = stack.mallocLong(waitSemaphoreCount);
-            IntBuffer waitDstStageMask = stack.mallocInt(waitSemaphoreCount);
-
-            Synchronization.INSTANCE.getWaitSemaphores(waitSemaphores);
-
-            for (int i = 0; i < waitSemaphoreCount; i++) {
-                waitDstStageMask.put(i, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-            }
-
-            waitSemaphores.position(0);
-            waitSemaphores.limit(waitSemaphoreCount);
-
-            submitInfo.pWaitSemaphores(waitSemaphores);
-            submitInfo.waitSemaphoreCount(waitSemaphores.limit());
-            submitInfo.pWaitDstStageMask(waitDstStageMask);
-
+            Vulkan.checkResult(vkEndCommandBuffer(currentCmdBuffer), "Ending partial frame");
             submitUploads();
             waitFences();
-
-            vkResetFences(device, inFlightFences.get(currentFrame));
-            if ((vkResult = vkQueueSubmit(DeviceManager.getGraphicsQueue().vkQueue(), submitInfo, inFlightFences.get(currentFrame))) != VK_SUCCESS) {
-                vkResetFences(device, inFlightFences.get(currentFrame));
-                throw new RuntimeException("Failed to submit draw command buffer: %s".formatted(VkResult.decode(vkResult)));
-            }
-
-            vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
-
+            submitWithFrameFence(frameSubmitInfo(stack));
+            Vulkan.checkResult(vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX),
+                    "Waiting for partial frame");
+            Synchronization.INSTANCE.scheduleCbReset();
             this.beginMainRenderPass(stack);
         }
     }
@@ -691,7 +619,7 @@ public class Renderer {
 
     public void submitUploads() {
         var transferCb = transferCbs.get(currentFrame);
-        boolean vkmod$logUpload = vkmod$uploadLogCount++ < 10;
+        boolean vkmod$logUpload = vkmod$uploadLogCount++ < 10 && VkOptions.probes();
         if (vkmod$logUpload) {
             Initializer.LOGGER.info("[vkdiag] submitUploads recording={} frame={}", transferCb.isRecording(), currentFrame);
         }
@@ -775,18 +703,15 @@ public class Renderer {
     }
 
     void waitForSwapChain() {
-        vkResetFences(device, inFlightFences.get(currentFrame));
-
-//        constexpr VkPipelineStageFlags t=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            //Empty Submit
-            VkSubmitInfo info = VkSubmitInfo.calloc(stack)
-                                            .sType$Default()
-                                            .pWaitSemaphores(stack.longs(imageAvailableSemaphores.get(currentFrame)))
-                                            .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
-
-            vkQueueSubmit(DeviceManager.getGraphicsQueue().vkQueue(), info, inFlightFences.get(currentFrame));
-            vkWaitForFences(device, inFlightFences.get(currentFrame), true, -1);
+        long acquire = takeAcquireSemaphore();
+        if (acquire == VK_NULL_HANDLE) return;
+        try (MemoryStack stack = stackPush()) {
+            VkSubmitInfo info = VkSubmitInfo.calloc(stack).sType$Default()
+                    .waitSemaphoreCount(1).pWaitSemaphores(stack.longs(acquire))
+                    .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+            submitWithFrameFence(info);
+            Vulkan.checkResult(vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX),
+                    "Waiting for acquired image");
         }
     }
 
@@ -835,6 +760,11 @@ public class Renderer {
 
         drawer.cleanUpResources();
         mainPass.cleanUp();
+        AndroidPresenter.cleanUp();
+        if (vkmod$windowVulkanSet) {
+            net.vulkanmod.vulkan.jni.VkNativeBridge.setWindowVulkan(0L, 0L);
+            vkmod$windowVulkanSet = false;
+        }
         swapChain.cleanUp();
 
         PipelineManager.destroyPipelines();
@@ -842,13 +772,11 @@ public class Renderer {
     }
 
     private void destroySyncObjects() {
-        for (int i = 0; i < framesNum; ++i) {
-            vkDestroyFence(device, inFlightFences.get(i), null);
-            vkDestroySemaphore(device, imageAvailableSemaphores.get(i), null);
-        }
+        for (long fence : inFlightFences) vkDestroyFence(device, fence, null);
+        for (long semaphore : imageAvailableSemaphores) vkDestroySemaphore(device, semaphore, null);
 
-        for (int i = 0; i < swapChain.getImagesNum(); ++i) {
-            vkDestroySemaphore(device, renderFinishedSemaphores.get(i), null);
+        for (long semaphore : renderFinishedSemaphores) {
+            vkDestroySemaphore(device, semaphore, null);
         }
     }
 
