@@ -34,7 +34,7 @@ public final class VkLibraryDevice implements GpuDeviceBackend {
         if (source instanceof net.vulkanmod.render.engine.VkGpuTexture vk) {
             return wrappedTextures.computeIfAbsent(source, key -> {
                 net.vulkanmod.vulkan.texture.VulkanImage image = vk.getVulkanImage();
-                return VkLibraryGpuTexture.wrap(this, vk, image.getId(), image.getCurrentLayout());
+                return VkLibraryGpuTexture.wrap(this, vk, image.getId(), image::getCurrentLayout);
             });
         }
         return source;

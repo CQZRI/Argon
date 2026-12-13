@@ -51,10 +51,11 @@ public class Device {
         this.vk11Properties = VkPhysicalDeviceVulkan11Properties.calloc().sType$Default();
         this.driverProperties = VkPhysicalDeviceDriverProperties.calloc().sType$Default();
         this.multiDrawPropertiesEXT = VkPhysicalDeviceMultiDrawPropertiesEXT.calloc().sType$Default();
-        this.properties.pNext(this.driverProperties);
-        this.properties.pNext(this.vk11Properties);
+        // pNext 是链尾追加：properties -> vk11 -> driver -> multiDraw
+        this.properties.pNext(this.vk11Properties.address());
+        this.vk11Properties.pNext(this.driverProperties.address());
         if (this.hasExtension("VK_EXT_multi_draw")) {
-            this.properties.pNext(this.multiDrawPropertiesEXT);
+            this.driverProperties.pNext(this.multiDrawPropertiesEXT.address());
             this.directMultiDrawSupported = true;
         }
 
@@ -70,10 +71,10 @@ public class Device {
         this.availableFeatures = VkPhysicalDeviceFeatures2.calloc().sType$Default();
 
         this.availableFeatures11 = VkPhysicalDeviceVulkan11Features.malloc().sType$Default();
-        this.availableFeatures.pNext(this.availableFeatures11);
-
         this.availableFeatures12 = VkPhysicalDeviceVulkan12Features.malloc().sType$Default();
-        this.availableFeatures.pNext(this.availableFeatures12);
+        // 链式：core -> 11 -> 12
+        this.availableFeatures.pNext(this.availableFeatures11.address());
+        this.availableFeatures11.pNext(this.availableFeatures12.address());
 
         vkGetPhysicalDeviceFeatures2(this.physicalDevice, this.availableFeatures);
 

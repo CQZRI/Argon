@@ -32,6 +32,7 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
     private long swapchain;
     private long[] images = new long[0];
     private int[] imageLayouts = new int[0];
+    private int swapchainFormat = 0;
     private long[] presentSemaphores = new long[0];
     private int width;
     private int height;
@@ -112,6 +113,7 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
             destroySwapchain();
 
             int[] format = chooseSurfaceFormat(stack);
+            this.swapchainFormat = format[0];
             int imageCount = Math.max(3, capabilities.minImageCount());
             if (capabilities.maxImageCount() > 0) imageCount = Math.min(imageCount, capabilities.maxImageCount());
             int presentMode = supportedPresentModes.contains(configuration.presentMode())
@@ -240,8 +242,13 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
         ensureConfigured();
         if (currentImage == NO_IMAGE) throw new IllegalStateException("No swapchain image has been acquired");
         VkLibraryCommandEncoder encoder = (VkLibraryCommandEncoder)backend;
-        encoder.waitFor(acquireSemaphores[acquireSemaphoreIndex]);
+        encoder.waitFor(acquireSemaphores[acquireSemaphoreIndex], org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkLibraryGpuTexture source = (VkLibraryGpuTexture)sourceView.texture();
+        int sourceFormat = VkLibraryVk.format(source.getFormat());
+        if (sourceFormat != swapchainFormat && !supportsBlit(sourceFormat, swapchainFormat)) {
+            System.getLogger(VkLibraryGpuSurface.class.getName()).log(System.Logger.Level.WARNING,
+                    "[vkpresent] blit 格式可能不受支持: " + sourceFormat + " -> " + swapchainFormat);
+        }
         encoder.transition(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         long destination = images[currentImage];
         try (MemoryStack stack = stackPush()) {
@@ -401,5 +408,21 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
         barrier.subresourceRange().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0).levelCount(1)
                 .baseArrayLayer(0).layerCount(1);
         vkCmdPipelineBarrier(command, (int) srcStage, (int) dstStage, 0, null, null, barrier);
+    }
+
+    private boolean supportsBlit(int sourceFormat, int destinationFormat) {
+        try (MemoryStack stack = stackPush()) {
+            org.lwjgl.vulkan.VkFormatProperties sourceProps = org.lwjgl.vulkan.VkFormatProperties.calloc(stack);
+            org.lwjgl.vulkan.VkFormatProperties destinationProps = org.lwjgl.vulkan.VkFormatProperties.calloc(stack);
+            org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceFormatProperties(
+                    context.physicalDevice(), sourceFormat, sourceProps);
+            org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceFormatProperties(
+                    context.physicalDevice(), destinationFormat, destinationProps);
+            boolean sourceOk = (sourceProps.optimalTilingFeatures()
+                    & org.lwjgl.vulkan.VK10.VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0;
+            boolean destinationOk = (destinationProps.optimalTilingFeatures()
+                    & org.lwjgl.vulkan.VK10.VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
+            return sourceOk && destinationOk;
+        }
     }
 }

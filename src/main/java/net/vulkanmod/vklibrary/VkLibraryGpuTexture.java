@@ -9,6 +9,7 @@ import org.lwjgl.vulkan.VkMemoryAllocateInfo;
 import org.lwjgl.vulkan.VkMemoryRequirements;
 
 import java.nio.LongBuffer;
+import java.util.function.IntSupplier;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.system.MemoryUtil.NULL;
@@ -22,6 +23,7 @@ final class VkLibraryGpuTexture extends GpuTexture {
     private final long memory;
     private int views;
     private int layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    private final IntSupplier externalLayout;
     private boolean closed;
     private boolean destroyed;
     private final boolean external;
@@ -33,6 +35,7 @@ final class VkLibraryGpuTexture extends GpuTexture {
             throw new IllegalArgumentException("Texture dimensions and mip count must be positive");
         this.device = device;
         this.context = device.context();
+        this.externalLayout = null;
         long createdImage = NULL;
         long allocatedMemory = NULL;
         try (MemoryStack stack = stackPush()) {
@@ -64,19 +67,24 @@ final class VkLibraryGpuTexture extends GpuTexture {
         external = false;
     }
 
-    /** 包装 VulkanMod 渲染器持有的图像（不拥有其生命周期）。 */
-    static VkLibraryGpuTexture wrap(VkLibraryDevice device, GpuTexture source, long image, int layout) {
-        return new VkLibraryGpuTexture(device, source, image, layout);
+    /**
+     * 包装 VulkanMod 渲染器持有的图像（不拥有其生命周期）。
+     * 不缓存 layout，而是持有 supplier 每次读取真实值。
+     */
+    static VkLibraryGpuTexture wrap(VkLibraryDevice device, GpuTexture source, long image,
+                                    IntSupplier layoutSupplier) {
+        return new VkLibraryGpuTexture(device, source, image, layoutSupplier);
     }
 
-    private VkLibraryGpuTexture(VkLibraryDevice device, GpuTexture source, long image, int layout) {
+    private VkLibraryGpuTexture(VkLibraryDevice device, GpuTexture source, long image,
+                                IntSupplier layoutSupplier) {
         super(source.usage(), source.getLabel(), source.getFormat(),
                 source.getWidth(0), source.getHeight(0), source.getDepthOrLayers(), source.getMipLevels());
         this.device = device;
         this.context = device.context();
         this.image = image;
         this.memory = NULL;
-        this.layout = layout;
+        this.externalLayout = layoutSupplier;
         this.external = true;
     }
 
@@ -87,8 +95,15 @@ final class VkLibraryGpuTexture extends GpuTexture {
     boolean isExternal() { return external; }
 
     long handle() { return image; }
-    int layout() { return layout; }
-    void layout(int value) { layout = value; }
+    /** 外部纹理每次读取渲染器的真实 layout；内部纹理用字段。 */
+    int layout() {
+        return external && externalLayout != null ? externalLayout.getAsInt() : layout;
+    }
+
+    /** 外部纹理的 layout 由渲染器管理，这里只更新内部纹理。 */
+    void layout(int value) {
+        if (!external) layout = value;
+    }
 
     synchronized void retainView() {
         if (destroyed) throw new IllegalStateException("Texture is destroyed");

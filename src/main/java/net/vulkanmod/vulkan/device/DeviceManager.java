@@ -230,11 +230,9 @@ public abstract class DeviceManager {
                 if (device.hasExtension(EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME)) {
                     enabledExtensions.add(EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
                     fullScreenExclusiveControl = true;
-                    Initializer.LOGGER.info("VK_EXT_full_screen_exclusive enabled: opting out of full screen exclusive control");
+                    Initializer.LOGGER.info("VK_EXT_full_screen_exclusive enabled (windowed mode, exclusive control disabled)");
                 }
             }
-
-            createInfo.ppEnabledExtensionNames(asPointerBuffer(enabledExtensions));
 
             if (device.hasExtension("VK_EXT_multi_draw")) {
                 enabledExtensions.add("VK_EXT_multi_draw");

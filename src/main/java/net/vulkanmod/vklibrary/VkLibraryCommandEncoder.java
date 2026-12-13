@@ -35,6 +35,7 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
     private boolean renderPassOpen;
     private long waitSemaphore;
     private long signalSemaphore;
+    private int waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     private VkLibraryRenderPass activeRenderPass;
     private long recordingSerial = 1;
     private long completedSerial;
@@ -114,8 +115,13 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
     VkCommandBuffer commandBuffer() { return commandBuffer; }
     VkLibraryDevice device() { return device; }
     void waitFor(long semaphore) {
+        waitFor(semaphore, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    }
+
+    void waitFor(long semaphore, int stage) {
         if (waitSemaphore != NULL) throw new IllegalStateException("Only one surface acquire is supported per submit");
         waitSemaphore = semaphore;
+        waitStage = stage;
     }
 
     void signal(long semaphore) {
@@ -135,7 +141,7 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
             VkSubmitInfo submit = VkSubmitInfo.calloc(stack).sType$Default().pCommandBuffers(stack.pointers(commandBuffer));
             if (waitSemaphore != NULL) {
                 submit.waitSemaphoreCount(1).pWaitSemaphores(stack.longs(waitSemaphore));
-                submit.pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_TRANSFER_BIT));
+                submit.pWaitDstStageMask(stack.ints(waitStage));
             }
             if (signalSemaphore != NULL) submit.pSignalSemaphores(stack.longs(signalSemaphore));
             check(vkQueueSubmit(context.graphicsQueue(), submit, slot.fence), "vkQueueSubmit");
@@ -265,6 +271,7 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
         clearColorTexture(color, value); clearDepthTexture(depth, depthValue);
     }
     @Override public void clearColorAndDepthTextures(GpuTexture color, Vector4fc value, GpuTexture depth, double depthValue, int x, int y, int width, int height) {
+        if (vkmod$isRendererTarget(color) || (depth != null && vkmod$isRendererTarget(depth))) return;
         VkLibraryGpuTexture colorTexture = texture(color);
         VkLibraryGpuTexture depthTexture = texture(depth);
         if (width <= 0 || height <= 0) return;
@@ -419,7 +426,7 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
         if (texture instanceof net.vulkanmod.render.engine.VkGpuTexture vk) {
             return wrappedTextures.computeIfAbsent(texture, key -> {
                 net.vulkanmod.vulkan.texture.VulkanImage image = vk.getVulkanImage();
-                return VkLibraryGpuTexture.wrap(device, vk, image.getId(), image.getCurrentLayout());
+                return VkLibraryGpuTexture.wrap(device, vk, image.getId(), image::getCurrentLayout);
             });
         }
         throw new ClassCastException("Unsupported texture type for VkLibrary encoder: " + texture.getClass().getName());

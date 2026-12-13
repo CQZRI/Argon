@@ -1,5 +1,5 @@
 plugins {
-    id 'dev.architectury.loom' version '1.11-SNAPSHOT'
+    id 'dev.architectury.loom-no-remap' version '1.17-SNAPSHOT'
     id 'maven-publish'
 }
 
@@ -16,8 +16,12 @@ repositories {
         url = 'https://maven.neoforged.net/releases'
     }
     maven {
-        name = 'Modrinth'
-        url = 'https://api.modrinth.com/maven'
+        name = "Modrinth"
+        url = "https://api.modrinth.com/maven"
+    }
+    maven {
+        name = "Sinytra"
+        url = uri("https://maven.su5ed.dev/releases")
     }
     mavenCentral()
 }
@@ -32,13 +36,11 @@ loom {
 
 dependencies {
     minecraft "net.minecraft:minecraft:${project.minecraft_version}"
-    mappings loom.officialMojangMappings()
     neoForge "net.neoforged:neoforge:${project.neoforge_version}"
 
     // Forgified Fabric API: provides FRAPI and the Fabric API modules VulkanMod relies on.
-    compileOnly fileTree(dir: 'libs/ffapi', include: '*.jar')
-    modImplementation "maven.modrinth:forgified-fabric-api:0.161.0+26.2+4.0.2"
-    include "maven.modrinth:forgified-fabric-api:0.161.0+26.2+4.0.2"
+    implementation("org.sinytra:forgified-fabric-loader:$versionForgifiedFabricLoader")
+    include(implementation("org.sinytra.forgified-fabric-api:forgified-fabric-api:${project.ffapi_ver}"))
 
     implementation("org.lwjgl:lwjgl-vulkan:${project.lwjgl_version}")
 
@@ -67,14 +69,14 @@ processResources {
 }
 
 tasks.withType(JavaCompile).configureEach {
-    it.options.release = 21
+    it.options.release = 25
 }
 
 java {
     withSourcesJar()
 
-    sourceCompatibility = JavaVersion.VERSION_21
-    targetCompatibility = JavaVersion.VERSION_21
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
 }
 
 jar {
@@ -90,4 +92,25 @@ publishing {
             from components.java
         }
     }
+}
+
+// 版本号资源（VkLibraryVersion 读取 /vklibrary-version.txt）
+tasks.register('generateVkLibraryVersion') {
+    def outDir = layout.buildDirectory.dir("generated/resources/vklibrary")
+    def version = project.version.toString()
+    outputs.dir(outDir)
+    doLast {
+        def dir = outDir.get().asFile
+        dir.mkdirs()
+        new File(dir, "vklibrary-version.txt").text = version
+    }
+}
+
+sourceSets.main.resources.srcDir(tasks.named('generateVkLibraryVersion'))
+
+// native 编译（可选，等价于 build.sh --native-only）
+tasks.register('buildNative', Exec) {
+    workingDir = rootDir
+    commandLine './build.sh', '--native-only'
+    environment 'ANDROID_NDK', System.getenv('ANDROID_NDK') ?: '/opt/android-ndk-r27d'
 }

@@ -62,6 +62,7 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
     private boolean descriptorsDirty = true;
     private boolean begun;
     private boolean ended;
+    private final boolean rendererOwned;
 
     // Fixed-function state buffered until the pass begins; recorded directly afterwards.
     private int scissorX;
@@ -138,6 +139,16 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         scissorY = area.y();
         scissorWidth = area.width();
         scissorHeight = area.height();
+
+        boolean owned = false;
+        for (VkLibraryGpuTextureView view : colorViews) {
+            if (view != null && view.texture().isExternal()) { owned = true; break; }
+        }
+        if (!owned && depthView != null && depthView.texture().isExternal()) owned = true;
+        // 实验开关：默认关闭，只有显式启用时才把主目标 pass 生命周期交给渲染器
+        boolean assumeOwned = Boolean.parseBoolean(
+                System.getProperty("vklibrary.assumeRendererOwnedMainTarget", "false"));
+        this.rendererOwned = owned && assumeOwned;
     }
 
     /**
@@ -149,6 +160,25 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
     void ensureBegun() {
         if (begun) return;
         begun = true;
+        if (rendererOwned) {
+            // 主目标作用域归渲染器：只记录状态，不重复 begin / 不重复转换布局
+            if (pipeline != null) recordPipelineBind();
+            if (pendingVertexMask != 0) {
+                try (MemoryStack stack = stackPush()) {
+                    for (int slot = 0; slot < pendingVertexBuffers.length; slot++) {
+                        if ((pendingVertexMask & (1 << slot)) == 0) continue;
+                        vkCmdBindVertexBuffers(encoder.commandBuffer(), slot,
+                                stack.longs(pendingVertexBuffers[slot]), stack.longs(pendingVertexOffsets[slot]));
+                    }
+                }
+                pendingVertexMask = 0;
+            }
+            if (pendingIndexType >= 0) {
+                vkCmdBindIndexBuffer(encoder.commandBuffer(), pendingIndexBuffer, 0, pendingIndexType);
+                pendingIndexType = -1;
+            }
+            return;
+        }
         for (TextureBinding binding : textures.values()) {
             VkLibraryGpuTexture sampled = binding.view.texture();
             if (sampled.layout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -191,6 +221,7 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
     void end() {
         if (ended) return;
         ended = true;
+        if (rendererOwned) return;
         if (!begun) {
             if (!hasClears) return;
             ensureBegun();
