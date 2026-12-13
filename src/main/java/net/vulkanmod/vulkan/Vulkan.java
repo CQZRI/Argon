@@ -107,19 +107,29 @@ public class Vulkan {
             return;
         }
 
-        Instance.createInstance();
-        createSurface(window);
-        DeviceManager.init(Instance.instance);
+        try {
+            Instance.createInstance();
+            createSurface(window);
+            DeviceManager.init(Instance.instance);
 
-        if (Platform.isAndroid()) {
-            net.vulkanmod.vulkan.jni.VkNativeBridge.setPresentQueue(
-                    DeviceManager.getPresentQueue().vkQueue().address());
+            if (Platform.isAndroid()) {
+                net.vulkanmod.vulkan.jni.VkNativeBridge.setPresentQueue(
+                        DeviceManager.getPresentQueue().vkQueue().address());
+            }
+
+            setupDepthFormat();
+            createVma();
+            MemoryTypes.createMemoryTypes();
+            createCommandPool();
+        } catch (Throwable failure) {
+            Initializer.LOGGER.error("initVulkan failed, cleaning up partial state", failure);
+            try {
+                cleanUp();
+            } catch (Throwable cleanupFailure) {
+                Initializer.LOGGER.warn("partial cleanup failed: {}", cleanupFailure.toString());
+            }
+            throw failure;
         }
-
-        setupDepthFormat();
-        createVma();
-        MemoryTypes.createMemoryTypes();
-        createCommandPool();
     }
     public static void createSurface(long handle) {
         window = handle;

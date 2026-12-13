@@ -10,7 +10,7 @@ P="$(cd "$(dirname "$0")" && pwd)"
 cd "$P"
 
 MODE="${1:-all}"
-JAVA_RELEASE="${JAVA_RELEASE:-21}"
+JAVA_RELEASE="${JAVA_RELEASE:-25}"
 NDK="${ANDROID_NDK:-/opt/android-ndk-r27d}"
 LIB_DIR="${MC_LIBS:-/tmp/fc1/libraries}"
 MC_JAR="${MC_JAR:-/tmp/fc1/versions/26.2/26.2.jar}"
