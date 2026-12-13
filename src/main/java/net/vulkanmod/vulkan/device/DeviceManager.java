@@ -115,7 +115,7 @@ public abstract class DeviceManager {
             // Get device properties
             deviceProperties = device.properties();
 
-            memoryProperties = VkPhysicalDeviceMemoryProperties.malloc();
+            memoryProperties = VkPhysicalDeviceMemoryProperties.calloc();
             vkGetPhysicalDeviceMemoryProperties(physicalDevice, memoryProperties);
 
             surfaceProperties = querySurfaceProperties(physicalDevice, stack);
