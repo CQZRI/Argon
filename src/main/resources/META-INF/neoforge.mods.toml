@@ -1,0 +1,40 @@
+modLoader = "javafml"
+loaderVersion = "[4,)"
+license = "LGPL-3.0"
+
+[[mods]]
+modId = "vulkanmod"
+version = "0.6.8+26.2-dev"
+displayName = "VulkanMod (MaliVk)"
+logoFile = "icon.png"
+authors = "Collateral, DeepSeek, cqzrl"
+description = '''
+Bring Vulkan to Minecraft!
+'''
+
+[[dependencies.vulkanmod]]
+modId = "neoforge"
+type = "required"
+versionRange = "[26.2,)"
+ordering = "NONE"
+side = "CLIENT"
+
+[[dependencies.vulkanmod]]
+modId = "fabric_api"
+type = "optional"
+versionRange = "[0,)"
+ordering = "BEFORE"
+side = "CLIENT"
+
+[[dependencies.vulkanmod]]
+modId = "minecraft"
+type = "required"
+versionRange = "[26.2,)"
+ordering = "NONE"
+side = "CLIENT"
+
+[[mixins]]
+config = "vulkanmod.mixins.json"
+
+[[mixins]]
+config = "malivk-sodium.mixins.json"

@@ -1,0 +1,93 @@
+plugins {
+    id 'dev.architectury.loom' version '1.11-SNAPSHOT'
+    id 'maven-publish'
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+    archivesName = project.archives_base_name
+}
+
+repositories {
+    maven {
+        name = 'NeoForged'
+        url = 'https://maven.neoforged.net/releases'
+    }
+    maven {
+        name = 'Modrinth'
+        url = 'https://api.modrinth.com/maven'
+    }
+    mavenCentral()
+}
+
+loom {
+    silentMojangMappingsLicense()
+
+    neoForge {
+        accessTransformers = files("src/main/resources/META-INF/accesstransformer.cfg")
+    }
+}
+
+dependencies {
+    minecraft "net.minecraft:minecraft:${project.minecraft_version}"
+    mappings loom.officialMojangMappings()
+    neoForge "net.neoforged:neoforge:${project.neoforge_version}"
+
+    // Forgified Fabric API: provides FRAPI and the Fabric API modules VulkanMod relies on.
+    compileOnly fileTree(dir: 'libs/ffapi', include: '*.jar')
+    modImplementation "maven.modrinth:forgified-fabric-api:0.161.0+26.2+4.0.2"
+    include "maven.modrinth:forgified-fabric-api:0.161.0+26.2+4.0.2"
+
+    implementation("org.lwjgl:lwjgl-vulkan:${project.lwjgl_version}")
+
+    def includeNatives = { name ->
+        implementation("$name:${project.lwjgl_version}")
+        runtimeOnly("$name:${project.lwjgl_version}:natives-windows")
+        runtimeOnly("$name:${project.lwjgl_version}:natives-linux")
+        runtimeOnly("$name:${project.lwjgl_version}:natives-macos")
+        runtimeOnly("$name:${project.lwjgl_version}:natives-macos-arm64")
+    }
+
+    includeNatives("org.lwjgl:lwjgl-vma")
+    includeNatives("org.lwjgl:lwjgl-shaderc")
+    includeNatives("org.lwjgl:lwjgl-spvc")
+
+    runtimeOnly("org.lwjgl:lwjgl-vulkan:${project.lwjgl_version}:natives-macos")
+    runtimeOnly("org.lwjgl:lwjgl-vulkan:${project.lwjgl_version}:natives-macos-arm64")
+}
+
+processResources {
+    inputs.property "version", project.version
+
+    filesMatching("META-INF/neoforge.mods.toml") {
+        expand "version": project.version
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    it.options.release = 21
+}
+
+java {
+    withSourcesJar()
+
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+jar {
+    from("LICENSE") {
+        rename { "${it}_${project.base.archivesName.get()}" }
+    }
+}
+
+publishing {
+    publications {
+        create("mavenJava", MavenPublication) {
+            artifactId = project.archives_base_name
+            from components.java
+        }
+    }
+}
