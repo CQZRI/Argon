@@ -49,14 +49,14 @@ public class MainTargetMixin extends RenderTarget {
 
     @Override
     public GpuTexture getColorTexture() {
-        net.vulkanmod.malivk.MaliVkDevice mali = net.vulkanmod.malivk.MaliVkDevice.instance();
+        net.vulkanmod.vklibrary.VkLibraryDevice mali = net.vulkanmod.vklibrary.VkLibraryDevice.instance();
         GpuTexture source = Renderer.getInstance().getMainPass().getColorAttachment();
         return mali != null ? mali.wrapVulkanTexture(source) : source;
     }
 
     @Override
     public GpuTextureView getColorTextureView() {
-        net.vulkanmod.malivk.MaliVkDevice mali = net.vulkanmod.malivk.MaliVkDevice.instance();
+        net.vulkanmod.vklibrary.VkLibraryDevice mali = net.vulkanmod.vklibrary.VkLibraryDevice.instance();
         if (mali != null) {
             GpuTextureView wrapped = mali.viewFor(Renderer.getInstance().getMainPass().getColorAttachment());
             if (wrapped != null) return wrapped;
@@ -66,7 +66,7 @@ public class MainTargetMixin extends RenderTarget {
 
     @Override
     public GpuTexture getDepthTexture() {
-        net.vulkanmod.malivk.MaliVkDevice mali = net.vulkanmod.malivk.MaliVkDevice.instance();
+        net.vulkanmod.vklibrary.VkLibraryDevice mali = net.vulkanmod.vklibrary.VkLibraryDevice.instance();
         GpuTexture source = Renderer.getInstance().getMainPass().getDepthAttachment();
         return mali != null ? mali.wrapVulkanTexture(source) : source;
     }

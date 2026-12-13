@@ -1,25 +1,25 @@
-# MaliVk
+# VkLibrary
 
 **为不支持官方 Vulkan 能力要求的设备，提供高性能的 Minecraft Vulkan 渲染路径。**
 
-MaliVk 不是 VulkanMod 的分叉，也不是它的续作或替代品。它针对的是一类被官方 Vulkan 后端**直接排除**的设备：显卡和驱动能跑 Vulkan，但缺少官方后端要求的 push descriptors、dynamic rendering 等能力——例如大量 Android 中端 GPU（Mali、Adreno、PowerVR）与 PC 老显卡。
+VkLibrary 不是 VulkanMod 的分叉，也不是它的续作或替代品。它针对的是一类被官方 Vulkan 后端**直接排除**的设备：显卡和驱动能跑 Vulkan，但缺少官方后端要求的 push descriptors、dynamic rendering 等能力——例如大量 Android 中端 GPU（Mali、Adreno、PowerVR）与 PC 老显卡。
 
 > 官方后端：Vulkan 1.2 + dynamic rendering + push descriptors，不满足就退回 OpenGL。
-> MaliVk：把这些能力变成可降级项，让同一批设备重新获得原生 Vulkan 渲染。
+> VkLibrary：把这些能力变成可降级项，让同一批设备重新获得原生 Vulkan 渲染。
 
 ## 目标设备
 
 | 平台 | 典型设备 | 现状 |
 |---|---|---|
-| Android | 不支持 push descriptor 的 Mali / Adreno / PowerVR | 官方后端不可用，MaliVk 提供降级路径 |
-| PC | 老一代显卡、旧驱动、旧 Mesa 环境 | 官方后端可能判定不可用，MaliVk 同样适用 |
+| Android | 不支持 push descriptor 的 Mali / Adreno / PowerVR | 官方后端不可用，VkLibrary 提供降级路径 |
+| PC | 老一代显卡、旧驱动、旧 Mesa 环境 | 官方后端可能判定不可用，VkLibrary 同样适用 |
 
 ## 架构
 
 ```
 Minecraft 26.2 / NeoForge
         │
-        ├─ 接口层 MaliVk：实现 GpuDevice / CommandEncoder / RenderPass / GpuSurface
+        ├─ 接口层 VkLibrary：实现 GpuDevice / CommandEncoder / RenderPass / GpuSurface
         │     缺失能力时自动降级：描述符集替代 push、legacy render pass 替代 dynamic rendering、
         │     逐 draw 回退替代 multi-draw、普通实例化替代 vertex attribute divisor
         │
@@ -29,11 +29,11 @@ Minecraft 26.2 / NeoForge
                PC 走标准交换链
 ```
 
-渲染器与接口层共用同一个 Vulkan 设备；主目标纹理以 MaliVk 类型暴露给 MC，清屏等操作由渲染器负责。
+渲染器与接口层共用同一个 Vulkan 设备；主目标纹理以 VkLibrary 类型暴露给 MC，清屏等操作由渲染器负责。
 
 ## 与 VulkanMod 的关系
 
-本项目基于 VulkanMod 的渲染器代码，完成了 26.2 / NeoForge 移植，并重写了整个图形接口层（MaliVk）。它不是 VulkanMod 的分支方向：VulkanMod 关注桌面高端设备上的性能，MaliVk 关注「被官方能力门槛挡住的设备」如何跑起来。
+本项目基于 VulkanMod 的渲染器代码，完成了 26.2 / NeoForge 移植，并重写了整个图形接口层（VkLibrary）。它不是 VulkanMod 的分支方向：VulkanMod 关注桌面高端设备上的性能，VkLibrary 关注「被官方能力门槛挡住的设备」如何跑起来。
 
 ## 状态
 
@@ -61,7 +61,7 @@ Minecraft 26.2 / NeoForge
 | `-Dvulkanmod.cSwapchain=1` | 强制 C 层 native 交换链 |
 | `-Dvulkanmod.offscreen=1` | 强制离屏模式（Android 默认就是离屏） |
 | `VULKANMOD_DUMP_FRAME=<n>` | 第 n 帧导出 `vmframe.png` |
-| `-Dmalivk.forceNoMultiDrawDirect=true` | 禁止声明 interleaved multi-draw（Sodium 改走 indirect 路径） |
+| `-Dvklibrary.forceNoMultiDrawDirect=true` | 禁止声明 interleaved multi-draw（Sodium 改走 indirect 路径） |
 
 未指定任何开关时：Android 上走「离屏渲染 + C 层零拷贝呈现」，桌面走标准交换链。
 

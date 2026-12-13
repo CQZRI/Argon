@@ -5,7 +5,7 @@ license = "LGPL-3.0"
 [[mods]]
 modId = "vulkanmod"
 version = "0.6.8+26.2-dev"
-displayName = "MaliVk"
+displayName = "VkLibrary"
 logoFile = "icon.png"
 authors = "Collateral, DeepSeek, cqzrl"
 description = '''
@@ -37,4 +37,4 @@ side = "CLIENT"
 config = "vulkanmod.mixins.json"
 
 [[mixins]]
-config = "malivk-sodium.mixins.json"
+config = "vklibrary-sodium.mixins.json"

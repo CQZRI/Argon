@@ -1,0 +1,16 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "net.vulkanmod.vklibrary.sodium.mixin",
+  "plugin": "net.vulkanmod.vklibrary.sodium.VkLibrarySodiumMixinPlugin",
+  "client": [
+    "GpuDeviceBackendAccessor",
+    "RenderPassBackendAccessor",
+    "DrawContextPassAccessor",
+    "DrawBackendMixin",
+    "VKDrawContextMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

@@ -42,11 +42,11 @@ echo "[4/5] 打包"
 rm -f "$OUT_JAR"
 cd /tmp/vkbuild && zip -q "$OUT_JAR" $(find net -name "*.class")
 cd "$P/src/main/resources"
-zip -q -r "$OUT_JAR" assets linux META-INF vulkanmod.mixins.json malivk-sodium.mixins.json vulkanmod.accesswidener
+zip -q -r "$OUT_JAR" assets linux META-INF vulkanmod.mixins.json vklibrary-sodium.mixins.json vulkanmod.accesswidener
 unzip -t "$OUT_JAR" | tail -1
 
 echo "[5/5] 一致性校验"
-for entry in META-INF/neoforge.mods.toml vulkanmod.mixins.json malivk-sodium.mixins.json linux/arm64/libvulkanmod_native.so; do
+for entry in META-INF/neoforge.mods.toml vulkanmod.mixins.json vklibrary-sodium.mixins.json linux/arm64/libvulkanmod_native.so; do
     if unzip -l "$OUT_JAR" | grep -q "$entry"; then
         echo "  ok  $entry"
     else
