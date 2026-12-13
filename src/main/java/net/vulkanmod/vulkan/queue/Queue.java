@@ -57,6 +57,15 @@ public abstract class Queue {
         }
     }
 
+    /** For synchronous one-shot work. Never recycle a buffer whose completion is unknown. */
+    public void submitAndWait(CommandPool.CommandBuffer commandBuffer) {
+        long fence = submitCommands(commandBuffer);
+        Vulkan.checkResult(vkWaitForFences(Vulkan.getVkDevice(), fence, true, -1L), "Waiting for graphics commands");
+        synchronized (this) {
+            commandBuffer.reset();
+        }
+    }
+
     public VkQueue vkQueue() {
         return this.vkQueue;
     }

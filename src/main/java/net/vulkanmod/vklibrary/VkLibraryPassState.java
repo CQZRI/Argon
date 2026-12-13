@@ -7,106 +7,104 @@ import org.lwjgl.vulkan.VkCommandBuffer;
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.VK10.*;
 
-/**
- * render pass 的固定管线状态。
- *
- * <p>旧实现把同一份状态存了两遍：pass 未开始时写进 {@code pending*} 字段、开始后直接调
- * {@code vkCmd*}，于是每个 setter 都是 {@code if (begun) {...} else {...}} 的双路径，
- * 两条路径的字段和命令必须人工保持同步，漏一处就是画错。
- *
- * <p>这里只保留一份状态：setter 永远只写字段，{@link #begin} 时统一回放一次，
- * 之后每次 setter 立即下发。录制状态由 {@code commandBuffer != null} 表示，
- * 不再需要调用方判断 {@code begun}。
- */
+/** One pass owns its state. Before begin, setters only replace pending values. */
 final class VkLibraryPassState {
-    private final int[] scissor = new int[4];
-    private final long[] vertexBuffers = new long[RenderPass.MAX_VERTEX_BUFFERS];
-    private final long[] vertexOffsets = new long[RenderPass.MAX_VERTEX_BUFFERS];
+    private int scissorX, scissorY, scissorWidth, scissorHeight;
+    private int viewportX, viewportY, viewportWidth, viewportHeight;
+    private long[] vertexBindings;
     private int vertexMask;
     private long indexBuffer;
     private int indexType = -1;
     private VkCommandBuffer commandBuffer;
+    private boolean externalCommands;
 
-    VkLibraryPassState(int x, int y, int width, int height) {
-        scissor[0] = x;
-        scissor[1] = y;
-        scissor[2] = width;
-        scissor[3] = height;
+    VkLibraryPassState(RenderPass.RenderArea area, int width, int height) {
+        viewportWidth = width;
+        viewportHeight = height;
+        scissorX = area.x();
+        scissorY = area.y();
+        scissorWidth = area.width();
+        scissorHeight = area.height();
     }
 
-    /** 命令缓冲区已进入 render pass：回放积压状态，之后的 setter 立即下发。 */
-    void begin(VkCommandBuffer commandBuffer) {
-        this.commandBuffer = commandBuffer;
-        recordScissor();
-        if (vertexMask != 0) {
-            try (MemoryStack stack = stackPush()) {
-                for (int slot = 0; slot < vertexBuffers.length; slot++) {
-                    if ((vertexMask & (1 << slot)) == 0) continue;
-                    vkCmdBindVertexBuffers(commandBuffer, slot,
-                            stack.longs(vertexBuffers[slot]), stack.longs(vertexOffsets[slot]));
-                }
-            }
-            vertexMask = 0;
+    void begin(VkCommandBuffer command, MemoryStack stack) {
+        commandBuffer = command;
+        recordViewport(stack);
+        recordScissor(stack);
+        for (int mask = vertexMask; mask != 0; mask &= mask - 1) {
+            int slot = Integer.numberOfTrailingZeros(mask);
+            recordVertexBuffer(stack, slot);
         }
-        if (indexType >= 0) {
-            vkCmdBindIndexBuffer(commandBuffer, indexBuffer, 0, indexType);
-            indexType = -1;
-        }
+        if (indexType >= 0) vkCmdBindIndexBuffer(command, indexBuffer, 0, indexType);
     }
 
-    /** pass 结束：停止下发，但保留状态字段（同一 pass 对象不会被复用，保留便于诊断）。 */
-    void end() {
-        commandBuffer = null;
+    // A mod can keep the raw handle and record state changes at any time after exposure.
+    void allowExternalCommands() {
+        externalCommands = true;
     }
 
-    void viewport(int width, int height) {
-        if (commandBuffer == null) return;
-        try (MemoryStack stack = stackPush()) {
-            org.lwjgl.vulkan.VkViewport.Buffer viewports = org.lwjgl.vulkan.VkViewport.calloc(1, stack)
-                    .x(0).y(0).width(width).height(height).minDepth(0).maxDepth(1);
-            vkCmdSetViewport(commandBuffer, 0, viewports);
+    void viewport(int x, int y, int width, int height) {
+        if (!externalCommands && viewportX == x && viewportY == y
+                && viewportWidth == width && viewportHeight == height) return;
+        viewportX = x;
+        viewportY = y;
+        viewportWidth = width;
+        viewportHeight = height;
+        if (commandBuffer != null) {
+            try (MemoryStack stack = stackPush()) { recordViewport(stack); }
         }
     }
 
     void scissor(int x, int y, int width, int height) {
-        scissor[0] = x;
-        scissor[1] = y;
-        scissor[2] = width;
-        scissor[3] = height;
-        recordScissor();
+        if (!externalCommands && scissorX == x && scissorY == y
+                && scissorWidth == width && scissorHeight == height) return;
+        scissorX = x;
+        scissorY = y;
+        scissorWidth = width;
+        scissorHeight = height;
+        if (commandBuffer != null) {
+            try (MemoryStack stack = stackPush()) { recordScissor(stack); }
+        }
     }
 
     void vertexBuffer(int slot, long handle, long offset) {
-        if (slot < 0 || slot >= vertexBuffers.length) {
+        if (slot < 0 || slot >= RenderPass.MAX_VERTEX_BUFFERS) {
             throw new IllegalArgumentException("Vertex buffer slot " + slot + " out of range");
         }
-        vertexBuffers[slot] = handle;
-        vertexOffsets[slot] = offset;
-        if (commandBuffer == null) {
-            vertexMask |= 1 << slot;
-            return;
-        }
-        try (MemoryStack stack = stackPush()) {
-            vkCmdBindVertexBuffers(commandBuffer, slot, stack.longs(handle), stack.longs(offset));
+        if (vertexBindings == null) vertexBindings = new long[RenderPass.MAX_VERTEX_BUFFERS * 2];
+        int at = slot * 2;
+        if (!externalCommands && (vertexMask & (1 << slot)) != 0
+                && vertexBindings[at] == handle && vertexBindings[at + 1] == offset) return;
+        vertexBindings[at] = handle;
+        vertexBindings[at + 1] = offset;
+        vertexMask |= 1 << slot;
+        if (commandBuffer != null) {
+            try (MemoryStack stack = stackPush()) { recordVertexBuffer(stack, slot); }
         }
     }
 
     void indexBuffer(long handle, int type) {
+        if (!externalCommands && indexBuffer == handle && indexType == type) return;
         indexBuffer = handle;
         indexType = type;
-        if (commandBuffer != null) {
-            vkCmdBindIndexBuffer(commandBuffer, handle, 0, type);
-            indexType = -1;
-        }
+        if (commandBuffer != null) vkCmdBindIndexBuffer(commandBuffer, handle, 0, type);
     }
 
-    private void recordScissor() {
-        if (commandBuffer == null) return;
-        try (MemoryStack stack = stackPush()) {
-            org.lwjgl.vulkan.VkRect2D.Buffer rect = org.lwjgl.vulkan.VkRect2D.calloc(1, stack);
-            rect.offset().set(scissor[0], scissor[1]);
-            rect.extent().set(scissor[2], scissor[3]);
-            vkCmdSetScissor(commandBuffer, 0, rect);
-        }
+    private void recordVertexBuffer(MemoryStack stack, int slot) {
+        int at = slot * 2;
+        vkCmdBindVertexBuffers(commandBuffer, slot, stack.longs(vertexBindings[at]), stack.longs(vertexBindings[at + 1]));
+    }
+
+    private void recordViewport(MemoryStack stack) {
+        var viewport = org.lwjgl.vulkan.VkViewport.calloc(1, stack).x(viewportX).y(viewportY)
+                .width(viewportWidth).height(viewportHeight).minDepth(0).maxDepth(1);
+        vkCmdSetViewport(commandBuffer, 0, viewport);
+    }
+
+    private void recordScissor(MemoryStack stack) {
+        var rect = org.lwjgl.vulkan.VkRect2D.calloc(1, stack);
+        rect.offset().set(scissorX, scissorY);
+        rect.extent().set(scissorWidth, scissorHeight);
+        vkCmdSetScissor(commandBuffer, 0, rect);
     }
 }

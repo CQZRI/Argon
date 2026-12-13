@@ -7,7 +7,6 @@ import net.vulkanmod.vulkan.texture.ImageUtil;
 import net.vulkanmod.vulkan.jni.VkNativeBridge;
 import net.vulkanmod.vulkan.queue.CommandPool;
 import net.vulkanmod.vulkan.texture.VulkanImage;
-import net.vulkanmod.vulkan.util.VUtil;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkCommandBuffer;
@@ -123,8 +122,7 @@ public final class DebugDump {
                     org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                     0, null, null, barrier);
 
-            long fence = DeviceManager.getGraphicsQueue().submitCommands(commandBuffer);
-            org.lwjgl.vulkan.VK10.vkWaitForFences(DeviceManager.vkDevice, fence, true, VUtil.UINT64_MAX);
+            DeviceManager.getGraphicsQueue().submitAndWait(commandBuffer);
         } catch (Throwable t) {
             Initializer.LOGGER.warn("[vkpresent] testClear failed: {}", t.toString());
             return;
@@ -141,9 +139,8 @@ public final class DebugDump {
         for (int y = 0; y < height; y++) {
             raw[pointer++] = 0;
             int base = y * width * 4;
-            for (int x = 0; x < width * 4; x++) {
-                raw[pointer++] = rgba.get(base + x);
-            }
+            rgba.get(base, raw, pointer, width * 4);
+            pointer += width * 4;
         }
 
         Deflater deflater = new Deflater();

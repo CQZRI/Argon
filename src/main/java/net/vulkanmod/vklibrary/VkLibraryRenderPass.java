@@ -61,20 +61,9 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
     private VkLibraryRenderPipeline pipeline;
     private boolean descriptorsDirty = true;
     private VkLibraryDescriptorCache.Key descriptorProbe;
-    private int viewportX, viewportY, viewportWidth, viewportHeight;
+    private final VkLibraryPassState state;
     private boolean begun;
     private boolean ended;
-
-    // Fixed-function state buffered until the pass begins; recorded directly afterwards.
-    private int scissorX;
-    private int scissorY;
-    private int scissorWidth;
-    private int scissorHeight;
-    private final long[] pendingVertexBuffers = new long[RenderPass.MAX_VERTEX_BUFFERS];
-    private final long[] pendingVertexOffsets = new long[RenderPass.MAX_VERTEX_BUFFERS];
-    private int pendingVertexMask;
-    private long pendingIndexBuffer;
-    private int pendingIndexType = -1;
 
     private static final class TextureBinding {
         VkLibraryGpuTextureView view;
@@ -101,8 +90,7 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         if (extentView == null) throw new IllegalArgumentException("Render pass has no attachments");
         outputWidth = extentView.getWidth(0);
         outputHeight = extentView.getHeight(0);
-        viewportWidth = outputWidth;
-        viewportHeight = outputHeight;
+        state = new VkLibraryPassState(descriptor.renderArea, outputWidth, outputHeight);
 
         colorViews = new VkLibraryGpuTextureView[colors.size()];
         boolean clears = depth != null && depth.clearValue().isPresent();
@@ -136,12 +124,6 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
                     ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
             renderPass = context.legacyRenderPass(colorFormats, colorLoadOps, depthFormat, depthLoadOp);
         }
-
-        RenderPass.RenderArea area = descriptor.renderArea;
-        scissorX = area.x();
-        scissorY = area.y();
-        scissorWidth = area.width();
-        scissorHeight = area.height();
     }
 
     /**
@@ -151,14 +133,12 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
      * leave their attachment layout.
      */
     void ensureBegun() {
-        if (begun) return;
+        if (!begun) begin(false);
+    }
+
+    private void begin(boolean clearOnly) {
         begun = true;
-        for (TextureBinding binding : textures.values()) {
-            VkLibraryGpuTexture sampled = binding.view.texture();
-            if (sampled.layout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                encoder.transition(sampled, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            }
-        }
+        if (!clearOnly) transitionSampledTextures();
         for (VkLibraryGpuTextureView view : colorViews) {
             if (view != null) encoder.transition(view.texture(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         }
@@ -168,24 +148,10 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         try (MemoryStack stack = stackPush()) {
             if (context.dynamicRendering()) beginDynamic(stack, false);
             else beginLegacy(stack, false);
-            setViewport(stack);
-            setScissor(stack, scissorX, scissorY, scissorWidth, scissorHeight);
+            // A clear-only pass needs the load operation, but no draw state.
+            if (!clearOnly) state.begin(encoder.commandBuffer(), stack);
         }
-        if (pipeline != null) recordPipelineBind();
-        if (pendingVertexMask != 0) {
-            try (MemoryStack stack = stackPush()) {
-                for (int slot = 0; slot < pendingVertexBuffers.length; slot++) {
-                    if ((pendingVertexMask & (1 << slot)) == 0) continue;
-                    vkCmdBindVertexBuffers(encoder.commandBuffer(), slot,
-                            stack.longs(pendingVertexBuffers[slot]), stack.longs(pendingVertexOffsets[slot]));
-                }
-            }
-            pendingVertexMask = 0;
-        }
-        if (pendingIndexType >= 0) {
-            vkCmdBindIndexBuffer(encoder.commandBuffer(), pendingIndexBuffer, 0, pendingIndexType);
-            pendingIndexType = -1;
-        }
+        if (!clearOnly && pipeline != null) recordPipelineBind();
     }
 
     /**
@@ -197,7 +163,7 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         ended = true;
         if (!begun) {
             if (!hasClears) return;
-            ensureBegun();
+            begin(true);
         }
         if (context.dynamicRendering()) vkCmdEndRenderingKHR(encoder.commandBuffer());
         else vkCmdEndRenderPass(encoder.commandBuffer());
@@ -313,29 +279,17 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
     private void splitForSampledTransitions() {
         if (context.dynamicRendering()) vkCmdEndRenderingKHR(encoder.commandBuffer());
         else vkCmdEndRenderPass(encoder.commandBuffer());
-        for (TextureBinding binding : textures.values()) {
-            VkLibraryGpuTexture sampled = binding.view.texture();
-            if (sampled.layout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                encoder.transition(sampled, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            }
-        }
+        transitionSampledTextures();
         try (MemoryStack stack = stackPush()) {
             if (context.dynamicRendering()) beginDynamic(stack, true);
             else beginLegacy(stack, true);
         }
     }
 
-    private void setViewport(MemoryStack stack) {
-        VkViewport.Buffer viewport = VkViewport.calloc(1, stack).x(viewportX).y(viewportY)
-                .width(viewportWidth).height(viewportHeight).minDepth(0).maxDepth(1);
-        vkCmdSetViewport(encoder.commandBuffer(), 0, viewport);
-    }
-
-    private void setScissor(MemoryStack stack, int x, int y, int width, int height) {
-        VkRect2D.Buffer scissor = VkRect2D.calloc(1, stack);
-        scissor.offset().set(x, y);
-        scissor.extent().set(width, height);
-        vkCmdSetScissor(encoder.commandBuffer(), 0, scissor);
+    private void transitionSampledTextures() {
+        for (TextureBinding binding : textures.values()) {
+            encoder.transition(binding.view.texture(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
     }
 
     private void recordPipelineBind() {
@@ -347,7 +301,10 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
 
     boolean hasDepth() { return descriptor.depthAttachment() != null; }
 
-    @Override public VkCommandBuffer vklibraryCommandBuffer() { return encoder.commandBuffer(); }
+    @Override public VkCommandBuffer vklibraryCommandBuffer() {
+        state.allowExternalCommands();
+        return encoder.commandBuffer();
+    }
     @Override public long vklibraryPipelineLayout() { return pipeline == null ? 0L : pipeline.pipelineLayout(); }
 
     @Override public void pushDebugGroup(Supplier<String> label) {}
@@ -388,14 +345,7 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         descriptorsDirty = true;
     }
     @Override public void enableScissor(int x, int y, int width, int height) {
-        if (begun) {
-            try (MemoryStack stack = stackPush()) { setScissor(stack, x, y, width, height); }
-        } else {
-            scissorX = x;
-            scissorY = y;
-            scissorWidth = width;
-            scissorHeight = height;
-        }
+        state.scissor(x, y, width, height);
     }
     @Override public void disableScissor() {
         RenderPass.RenderArea area = descriptor.renderArea;
@@ -404,25 +354,11 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
     @Override public void setVertexBuffer(int slot, GpuBufferSlice buffer) {
         long handle = buffer == null ? 0 : ((VkLibraryGpuBuffer) buffer.buffer()).handle();
         long offset = buffer == null ? 0 : buffer.offset();
-        if (begun) {
-            try (MemoryStack stack = stackPush()) {
-                vkCmdBindVertexBuffers(encoder.commandBuffer(), slot, stack.longs(handle), stack.longs(offset));
-            }
-        } else {
-            pendingVertexBuffers[slot] = handle;
-            pendingVertexOffsets[slot] = offset;
-            pendingVertexMask |= 1 << slot;
-        }
+        state.vertexBuffer(slot, handle, offset);
     }
     @Override public void setIndexBuffer(GpuBuffer buffer, IndexType type) {
-        long handle = ((VkLibraryGpuBuffer) buffer).handle();
         int vkType = type == IndexType.SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-        if (begun) {
-            vkCmdBindIndexBuffer(encoder.commandBuffer(), handle, 0, vkType);
-        } else {
-            pendingIndexBuffer = handle;
-            pendingIndexType = vkType;
-        }
+        state.indexBuffer(((VkLibraryGpuBuffer) buffer).handle(), vkType);
     }
     @Override public void drawIndexed(int indexCount, int instanceCount, int firstIndex, int baseVertex, int firstInstance) {
         pushDescriptors();
@@ -667,12 +603,6 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
 
     // Also used by loaders which extend the vanilla 26.2 pass interface.
     public void setViewport(int x, int y, int width, int height) {
-        viewportX = x;
-        viewportY = y;
-        viewportWidth = width;
-        viewportHeight = height;
-        if (begun) {
-            try (MemoryStack stack = stackPush()) { setViewport(stack); }
-        }
+        state.viewport(x, y, width, height);
     }
 }

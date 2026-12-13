@@ -11,6 +11,9 @@ import java.util.Collections;
 import java.util.List;
 
 final class VkLibraryTransientMemory implements TransientMemory {
+    // One bounded, lazily allocated CPU arena per submit slot. Large/overflow
+    // allocations still retire with the submission rather than increasing the high-water mark.
+    private static final int CPU_ARENA_BYTES = 256 * 1024;
     private static final long BLOCK_SIZE = 16L * 1024L * 1024L;
     private static final int ALL_GPU_USAGES = GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_COPY_SRC
             | GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_INDEX | GpuBuffer.USAGE_UNIFORM
@@ -19,6 +22,8 @@ final class VkLibraryTransientMemory implements TransientMemory {
 
     private final VkLibraryDevice device;
     private final VkLibraryCommandEncoder encoder;
+    private ByteBuffer cpuArena;
+    private int cpuOffset;
     private List<ByteBuffer> cpuAllocations = new ArrayList<>();
     private final List<MappedBlock> mappedBlocks = new ArrayList<>();
     private final List<GpuBlock> gpuBlocks = new ArrayList<>();
@@ -67,10 +72,25 @@ final class VkLibraryTransientMemory implements TransientMemory {
     }
 
     @Override public ByteBuffer allocateCpu(long size, long alignment, long submitIndex, long lifetime) {
-        if (size > Integer.MAX_VALUE) throw new IllegalArgumentException("CPU allocation exceeds 2 GiB");
-        ByteBuffer result = MemoryUtil.memAlloc((int)size);
-        cpuAllocations.add(result);
-        return result;
+        if (size < 0 || size > Integer.MAX_VALUE) throw new IllegalArgumentException("Invalid CPU allocation size");
+        long boundary = Math.max(1, alignment);
+        if (lifetime == 1 && size > 0 && size <= CPU_ARENA_BYTES && boundary <= CPU_ARENA_BYTES) {
+            if (cpuArena == null) cpuArena = MemoryUtil.memAlloc(CPU_ARENA_BYTES);
+            long base = MemoryUtil.memAddress(cpuArena);
+            long start = alignUp(base + cpuOffset, boundary);
+            long offset = start - base;
+            if (offset <= CPU_ARENA_BYTES - size) {
+                cpuOffset = (int) (offset + size);
+                return MemoryUtil.memByteBuffer(start, (int) size);
+            }
+        }
+
+        // Retain the original pointer for memFree, even if the returned view starts later.
+        long bytes = Math.addExact(Math.max(1, size), boundary - 1);
+        ByteBuffer allocation = MemoryUtil.memAlloc(Math.toIntExact(bytes));
+        cpuAllocations.add(allocation);
+        long address = alignUp(MemoryUtil.memAddress(allocation), boundary);
+        return MemoryUtil.memByteBuffer(address, (int) size);
     }
 
     @Override public GpuBufferSlice.MappedView allocateStaging(long size, long alignment, int usage,
@@ -215,11 +235,18 @@ final class VkLibraryTransientMemory implements TransientMemory {
     }
 
     void recycle() {
+        // The owning slot has waited on its fence and completed all deferred callbacks.
+        cpuOffset = 0;
         // The first allocation from each selected block starts at zero.
         mappedBlockIndex = gpuBlockIndex = -1;
     }
 
     void destroy() {
+        if (cpuArena != null) {
+            MemoryUtil.memFree(cpuArena);
+            cpuArena = null;
+            cpuOffset = 0;
+        }
         Retired retired = retire();
         if (retired != null) retired.close();
         for (MappedBlock block : mappedBlocks) block.mapping.close();

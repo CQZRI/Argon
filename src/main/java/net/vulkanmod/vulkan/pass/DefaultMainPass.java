@@ -104,7 +104,9 @@ public class DefaultMainPass implements MainPass {
 
         if (this.mainFramebuffer == Renderer.getInstance().getSwapChain()) {
             try (MemoryStack stack = MemoryStack.stackPush()) {
-                this.mainFramebuffer.getColorAttachment().transitionImageLayout(stack, commandBuffer, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                SwapChain chain = Renderer.getInstance().getSwapChain();
+                int finalLayout = chain.vkmod$isOffscreen ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                chain.getColorAttachment().transitionImageLayout(stack, commandBuffer, finalLayout);
             }
         }
 

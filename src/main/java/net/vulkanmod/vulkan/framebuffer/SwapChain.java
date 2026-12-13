@@ -37,7 +37,7 @@ import static org.lwjgl.vulkan.VK10.*;
 public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
     // Necessary until tearing-control-unstable-v1 is fully implemented on all GPU Drivers for Wayland
     // (As Immediate Mode (and by extension Screen tearing) doesn't exist on some Wayland installations currently)
-    private static final int defUncappedMode = checkPresentMode(VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR);
+    private static final int[] UNCAPPED_MODES = {VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR};
 
     private final Long2ReferenceOpenHashMap<long[]> FBO_map = new Long2ReferenceOpenHashMap<>();
 
@@ -73,22 +73,40 @@ public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
         Initializer.LOGGER.info("SwapChain.recreate: waiting for device idle");
         Vulkan.waitIdle();
 
-        if (this.depthAttachment != null) {
-            this.depthAttachment.free();
-            this.depthAttachment = null;
-        }
-
         if (!DYNAMIC_RENDERING) {
             this.FBO_map.forEach((pass, framebuffers) -> Arrays.stream(framebuffers).forEach(id -> vkDestroyFramebuffer(getVkDevice(), id, null)));
             this.FBO_map.clear();
         }
 
+        releaseAttachments();
         createSwapChain();
+    }
+
+    private void releaseAttachments() {
+        var sharedDevice = net.vulkanmod.vklibrary.VkLibraryDevice.instance();
+        if (depthAttachment != null) {
+            if (sharedDevice != null) sharedDevice.releaseWrappedAttachment(depthAttachment.getId());
+            depthAttachment.free();
+            depthAttachment = null;
+        }
+        if (swapChainImages == null) return;
+        for (VulkanImage image : swapChainImages) {
+            if (sharedDevice != null) sharedDevice.releaseWrappedAttachment(image.getId());
+            if (vkmod$isOffscreen) image.free();
+            else vkDestroyImageView(getVkDevice(), image.getImageView(), null);
+        }
+        swapChainImages.clear();
+        hasImages = acquired = vkmod$isOffscreen = false;
     }
 
     private void createSwapChain() {
         // 离屏模式：不创建真实交换链，渲染到自有图像，present 时 blit 到窗口
         if (isOffscreenEnabled()) {
+            if (swapChainId != VK_NULL_HANDLE && !skipSwapchainDestroy) {
+                vkDestroySwapchainKHR(getVkDevice(), swapChainId, null);
+            }
+            swapChainId = VK_NULL_HANDLE;
+            skipSwapchainDestroy = false;
             this.vkmod$isOffscreen = true;
             int w = FALLBACK_WIDTH;
             int h = FALLBACK_HEIGHT;
@@ -105,6 +123,7 @@ public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
             }
             this.width = w;
             this.height = h;
+            this.extent2D = VkExtent2D.create().set(w, h);
             this.format = org.lwjgl.vulkan.VK10.VK_FORMAT_R8G8B8A8_UNORM;
             this.swapChainImages = new ArrayList<>(3);
             for (int i = 0; i < 3; i++) {
@@ -155,6 +174,7 @@ public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
                     this.format = format;
                     this.width = net.vulkanmod.vulkan.jni.VkNativeBridge.getSwapchainWidth();
                     this.height = net.vulkanmod.vulkan.jni.VkNativeBridge.getSwapchainHeight();
+                    this.extent2D = VkExtent2D.create().set(this.width, this.height);
                     this.swapChainImages = new ArrayList<>(images.length);
                     for (long imageId : images) {
                         long imageView = VulkanImage.createImageView(imageId, format, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
@@ -185,7 +205,7 @@ public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
                 net.vulkanmod.vulkan.jni.VkNativeBridge.setBuffersGeometry(extent.width(), extent.height());
             }
 
-            if (extent.width() == 0 && extent.height() == 0) {
+            if (extent.width() == 0 || extent.height() == 0) {
                 if (this.swapChainId != VK_NULL_HANDLE) {
                     vkDestroySwapchainKHR(device, this.swapChainId, null);
                     this.swapChainId = VK_NULL_HANDLE;
@@ -212,6 +232,7 @@ public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
 
             // Image settings
             this.format = surfaceFormat.format();
+            this.isBGRAformat = this.format == VK_FORMAT_B8G8R8A8_UNORM;
 
             VkExtent2D minExtent = surfaceProperties.capabilities.minImageExtent();
             VkExtent2D maxExtent = surfaceProperties.capabilities.maxImageExtent();
@@ -238,6 +259,7 @@ public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
             if ((supportedUsage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) {
                 imageUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
             }
+            imageUsage |= supportedUsage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
             createInfo.imageUsage(imageUsage);
 
             Queue.QueueFamilyIndices indices = Queue.getQueueFamilies();
@@ -254,9 +276,9 @@ public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
             if ((currentTransform & org.lwjgl.vulkan.KHRSurface.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR) != 0
                     || (currentTransform & org.lwjgl.vulkan.KHRSurface.VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) != 0) {
                 Initializer.LOGGER.info("[vkswap] surface currentTransform=0x{}, swapping extent {}x{} -> {}x{}",
-                        Integer.toHexString(currentTransform), this.extent2D.width(), this.extent2D.height(),
-                        this.extent2D.height(), this.extent2D.width());
-                createInfo.imageExtent().set(this.extent2D.height(), this.extent2D.width());
+                        Integer.toHexString(currentTransform), clampedW, clampedH, clampedH, clampedW);
+                clampedExtent.set(clampedH, clampedW);
+                createInfo.imageExtent(clampedExtent);
             }
             createInfo.preTransform(org.lwjgl.vulkan.KHRSurface.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR);
             createInfo.compositeAlpha(VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
@@ -274,6 +296,7 @@ public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
                 if (!this.skipSwapchainDestroy) {
                     vkDestroySwapchainKHR(device, this.swapChainId, null);
                 }
+                this.swapChainId = VK_NULL_HANDLE;
                 this.skipSwapchainDestroy = false;
             }
 
@@ -362,28 +385,19 @@ public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
             this.FBO_map.clear();
         }
 
-        vkDestroySwapchainKHR(device, this.swapChainId, null);
-        this.swapChainImages.forEach(image -> vkDestroyImageView(device, image.getImageView(), null));
-
-        this.depthAttachment.free();
+        releaseAttachments();
+        if (swapChainId != VK_NULL_HANDLE) vkDestroySwapchainKHR(device, swapChainId, null);
+        swapChainId = VK_NULL_HANDLE;
     }
 
     private VkSurfaceFormatKHR getFormat(VkSurfaceFormatKHR.Buffer availableFormats) {
-        List<VkSurfaceFormatKHR> list = availableFormats.stream().toList();
-
-        VkSurfaceFormatKHR format = list.get(0);
-
-        for (VkSurfaceFormatKHR availableFormat : list) {
-            if (availableFormat.format() == VK_FORMAT_R8G8B8A8_UNORM && availableFormat.colorSpace() == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-                return availableFormat;
-
-            if (availableFormat.format() == VK_FORMAT_B8G8R8A8_UNORM && availableFormat.colorSpace() == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-                format = availableFormat;
-            }
+        VkSurfaceFormatKHR format = availableFormats.get(0);
+        for (int i = 0; i < availableFormats.limit(); i++) {
+            VkSurfaceFormatKHR candidate = availableFormats.get(i);
+            if (candidate.colorSpace() != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) continue;
+            if (candidate.format() == VK_FORMAT_R8G8B8A8_UNORM) return candidate;
+            if (candidate.format() == VK_FORMAT_B8G8R8A8_UNORM) format = candidate;
         }
-
-        if (format.format() == VK_FORMAT_B8G8R8A8_UNORM)
-            isBGRAformat = true;
         return format;
     }
 
@@ -392,29 +406,7 @@ public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
             return VK_PRESENT_MODE_FIFO_KHR;
         }
 
-        int requestedMode = vsync ? VK_PRESENT_MODE_FIFO_KHR : defUncappedMode;
-
-        // FIFO mode is the only mode that has to be supported
-        if (requestedMode == VK_PRESENT_MODE_FIFO_KHR)
-            return VK_PRESENT_MODE_FIFO_KHR;
-
-        for (int i = 0; i < availablePresentModes.capacity(); i++) {
-            if (availablePresentModes.get(i) == requestedMode) {
-                return requestedMode;
-            }
-        }
-
-        Initializer.LOGGER.warn("Requested mode not supported: " + getDisplayModeString(requestedMode) + ": using FIFO present mode");
-        return VK_PRESENT_MODE_FIFO_KHR;
-    }
-
-    private String getDisplayModeString(int requestedMode) {
-        return switch (requestedMode) {
-            case VK_PRESENT_MODE_IMMEDIATE_KHR -> "Immediate";
-            case VK_PRESENT_MODE_MAILBOX_KHR -> "Mailbox (FastSync)";
-            case VK_PRESENT_MODE_FIFO_RELAXED_KHR -> "FIFO Relaxed (Adaptive VSync)";
-            default -> "FIFO (VSync)";
-        };
+        return vsync ? VK_PRESENT_MODE_FIFO_KHR : checkPresentMode(availablePresentModes);
     }
 
     private static VkExtent2D getExtent(VkSurfaceCapabilitiesKHR capabilities) {
@@ -429,7 +421,7 @@ public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
 
         glfwGetFramebufferSize(window, width, height);
 
-        VkExtent2D actualExtent = VkExtent2D.malloc(MemoryStack.stackPush()).set(width.get(0), height.get(0));
+        VkExtent2D actualExtent = VkExtent2D.malloc(stackGet()).set(width.get(0), height.get(0));
 
         VkExtent2D minExtent = capabilities.minImageExtent();
         VkExtent2D maxExtent = capabilities.maxImageExtent();
@@ -440,18 +432,13 @@ public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
         return actualExtent;
     }
 
-    private static int checkPresentMode(int... requestedModes) {
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            var a = DeviceManager.querySurfaceProperties(vkDevice.getPhysicalDevice(), stack).presentModes;
-            for (int dMode : requestedModes) {
-                for (int i = 0; i < a.capacity(); i++) {
-                    if (a.get(i) == dMode) {
-                        return dMode;
-                    }
-                }
+    private static int checkPresentMode(IntBuffer modes) {
+        for (int preferred : UNCAPPED_MODES) {
+            for (int i = modes.position(); i < modes.limit(); i++) {
+                if (modes.get(i) == preferred) return preferred;
             }
-            return VK_PRESENT_MODE_FIFO_KHR; // If None of the request modes exist/are supported by Driver
         }
+        return VK_PRESENT_MODE_FIFO_KHR;
     }
 
     public long getId() {
@@ -518,15 +505,16 @@ public class SwapChain extends Framebuffer implements GpuSurfaceBackend {
         boolean newVsync = configuration.presentMode() == GpuSurface.PresentMode.FIFO
                 || configuration.presentMode() == GpuSurface.PresentMode.FIFO_RELAXED;
 
-        if (this.vsync == newVsync && this.swapChainId != VK_NULL_HANDLE && this.hasImages) {
+        if (this.vsync == newVsync && this.hasImages && configuration.width() == this.width
+                && configuration.height() == this.height) {
             Initializer.LOGGER.info("SwapChain.configure: unchanged, reusing swapchain {}x{}", this.width, this.height);
             return;
         }
 
         Initializer.LOGGER.info("SwapChain.configure: resolving present mode");
         this.vsync = newVsync;
-        this.recreate();
-        Initializer.LOGGER.info("SwapChain.configure done: {}x{}", this.width, this.height);
+        // Recreate at the frame boundary together with the renderer's passes, fences and views.
+        Renderer.scheduleSwapChainUpdate();
     }
 
     @Override

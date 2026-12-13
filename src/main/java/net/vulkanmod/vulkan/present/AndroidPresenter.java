@@ -9,7 +9,6 @@ import net.vulkanmod.vulkan.jni.VkNativeBridge;
 import net.vulkanmod.vulkan.queue.CommandPool;
 import net.vulkanmod.vulkan.texture.ImageUtil;
 import net.vulkanmod.vulkan.texture.VulkanImage;
-import net.vulkanmod.vulkan.util.VUtil;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkCommandBuffer;
@@ -45,7 +44,7 @@ public final class AndroidPresenter {
             }
             return;
         }
-        if ((logCounter++ % 60) == 0) {
+        if (VkOptions.probes() && (logCounter++ % 60) == 0) {
             Initializer.LOGGER.info("[vkpresent] blit {}x{} -> window image 0x{}",
                     source.width, source.height, Long.toHexString(destination));
         }
@@ -105,8 +104,7 @@ public final class AndroidPresenter {
 
             source.transitionImageLayout(stack, command, previousLayout);
 
-            long fence = DeviceManager.getGraphicsQueue().submitCommands(commandBuffer);
-            org.lwjgl.vulkan.VK10.vkWaitForFences(DeviceManager.vkDevice, fence, true, VUtil.UINT64_MAX);
+            DeviceManager.getGraphicsQueue().submitAndWait(commandBuffer);
         } catch (Throwable t) {
             Initializer.LOGGER.warn("[vkpresent] blit failed: {}", t.toString());
             return;
@@ -123,10 +121,9 @@ public final class AndroidPresenter {
             VulkanImage image = swapChain.getImages().get(imageIndex);
             long required = (long) image.width * image.height * 4;
             if (cpuPointer == 0L || cpuCapacity < required) {
-                if (cpuPointer != 0L) {
-                    MemoryUtil.nmemFree(cpuPointer);
-                }
-                cpuPointer = MemoryUtil.nmemAlloc(required);
+                long replacement = MemoryUtil.nmemAllocChecked(required);
+                if (cpuPointer != 0L) MemoryUtil.nmemFree(cpuPointer);
+                cpuPointer = replacement;
                 cpuCapacity = required;
             }
             ImageUtil.downloadTexture(image, cpuPointer);

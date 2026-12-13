@@ -66,7 +66,8 @@ public class CommandPool {
         allocInfo.commandBufferCount(size);
 
         PointerBuffer pCommandBuffer = stack.mallocPointer(size);
-        vkAllocateCommandBuffers(Vulkan.getVkDevice(), allocInfo, pCommandBuffer);
+        Vulkan.checkResult(vkAllocateCommandBuffers(Vulkan.getVkDevice(), allocInfo, pCommandBuffer),
+                "Allocating pooled command buffers");
 
         VkFenceCreateInfo fenceInfo = VkFenceCreateInfo.calloc(stack);
         fenceInfo.sType$Default();
@@ -77,10 +78,14 @@ public class CommandPool {
 
         for (int i = 0; i < size; ++i) {
             LongBuffer pFence = stack.mallocLong(1);
-            vkCreateFence(Vulkan.getVkDevice(), fenceInfo, null, pFence);
+            Vulkan.checkResult(vkCreateFence(Vulkan.getVkDevice(), fenceInfo, null, pFence), "Creating command fence");
 
             LongBuffer pSemaphore = stack.mallocLong(1);
-            vkCreateSemaphore(Vulkan.getVkDevice(), semaphoreCreateInfo, null, pSemaphore);
+            int result = vkCreateSemaphore(Vulkan.getVkDevice(), semaphoreCreateInfo, null, pSemaphore);
+            if (result != VK_SUCCESS) {
+                vkDestroyFence(Vulkan.getVkDevice(), pFence.get(0), null);
+                Vulkan.checkResult(result, "Creating command semaphore");
+            }
 
             VkCommandBuffer vkCommandBuffer = new VkCommandBuffer(pCommandBuffer.get(i), Vulkan.getVkDevice());
             CommandBuffer commandBuffer = new CommandBuffer(this, vkCommandBuffer, pFence.get(0), pSemaphore.get(0));
@@ -147,7 +152,7 @@ public class CommandPool {
             beginInfo.sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
             beginInfo.flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
 
-            vkBeginCommandBuffer(this.handle, beginInfo);
+            Vulkan.checkResult(vkBeginCommandBuffer(this.handle, beginInfo), "Beginning pooled command buffer");
 
             this.recording = true;
         }
@@ -155,9 +160,8 @@ public class CommandPool {
         public long submitCommands(MemoryStack stack, VkQueue queue, boolean useSemaphore) {
             long fence = this.fence;
 
-            vkEndCommandBuffer(this.handle);
-
-            vkResetFences(Vulkan.getVkDevice(), this.fence);
+            Vulkan.checkResult(vkEndCommandBuffer(this.handle), "Ending pooled command buffer");
+            Vulkan.checkResult(vkResetFences(Vulkan.getVkDevice(), this.fence), "Resetting command fence");
 
             VkSubmitInfo submitInfo = VkSubmitInfo.calloc(stack);
             submitInfo.sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
@@ -167,7 +171,7 @@ public class CommandPool {
                 submitInfo.pSignalSemaphores(stack.longs(this.semaphore));
             }
 
-            vkQueueSubmit(queue, submitInfo, fence);
+            Vulkan.checkResult(vkQueueSubmit(queue, submitInfo, fence), "Submitting pooled command buffer");
 
             this.recording = false;
             this.submitted = true;
