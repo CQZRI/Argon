@@ -85,8 +85,9 @@ public final class AndroidPresenter {
             region.dstSubresource().mipLevel(0);
             region.dstSubresource().baseArrayLayer(0);
             region.dstSubresource().layerCount(1);
-            region.dstOffsets(0).set(0, 0, 0);
-            region.dstOffsets(1).set(source.width, source.height, 1);
+            // 渲染器按 MC 的 Y 向上约定绘制，窗口缓冲是 Y 向下，呈现时翻转一次
+            region.dstOffsets(0).set(0, source.height, 0);
+            region.dstOffsets(1).set(source.width, 0, 1);
 
             org.lwjgl.vulkan.VK10.vkCmdBlitImage(command, source.getId(),
                     org.lwjgl.vulkan.VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
