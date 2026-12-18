@@ -44,6 +44,7 @@ public class EntityRendererM<T extends Entity> {
         if(Initializer.CONFIG.entityCulling) {
             WorldRenderer worldRenderer = WorldRenderer.getInstance();
 
+            if (worldRenderer == null || worldRenderer.getSectionGrid() == null) return frustum.isVisible(aABB);
             Vec3 pos = aABB.getCenter();
 
             RenderSection section = worldRenderer.getSectionGrid().getSectionAtBlockPos((int) pos.x(), (int) pos.y(), (int) pos.z());

@@ -17,37 +17,47 @@ public class VkTransientMemory implements TransientMemory {
     }
 
     @Override
-    public ByteBuffer allocateCpu(long size, long alignment, long lifetime, long flags) {
+    public ByteBuffer allocateCpu(long size, long alignment, long minimumAllocation, long elementSize) {
         return MemoryUtil.memAlloc((int) size);
     }
 
     @Override
-    public GpuBufferSlice.MappedView allocateStaging(long size, long alignment, int usage, long lifetime, long flags) {
+    public GpuBufferSlice.MappedView allocateStaging(long size, long alignment, int usage, long minimumAllocation, long elementSize) {
         return this.allocateMapped(size, usage);
     }
 
     @Override
-    public GpuBufferSlice allocateGpu(long size, long alignment, int usage, long lifetime, long flags) {
+    public GpuBufferSlice allocateGpu(long size, long alignment, int usage, long minimumAllocation, long elementSize) {
         return this.device.createBuffer((java.util.function.Supplier<String>) null, usage, size).slice();
     }
 
     @Override
-    public GpuBufferSlice.MappedView allocateGpuMapped(long size, long alignment, int usage, long lifetime, long flags) {
+    public GpuBufferSlice.MappedView allocateGpuMapped(long size, long alignment, int usage, long minimumAllocation, long elementSize) {
         return this.allocateMapped(size, usage);
     }
 
     @Override
-    public GpuBufferSlice uploadStaging(List<ByteBuffer> data, long alignment, int usage, long lifetime, long flags) {
-        GpuBuffer buffer = this.device.createBuffer((java.util.function.Supplier<String>) null, usage, data.get(0).remaining());
-        ByteBuffer dst = buffer.map(true, false).data();
-        data.forEach(dst::put);
-        dst.flip();
-        return buffer.slice();
+    public GpuBufferSlice uploadStaging(List<ByteBuffer> data, long alignment, int usage, long minimumAllocation, long elementSize) {
+        long stride = Math.max(1L, alignment);
+        long size = 0;
+        for (ByteBuffer source : data) {
+            size = Math.addExact(size, source.remaining());
+            size = Math.addExact(size, (stride - size % stride) % stride);
+        }
+        try (GpuBufferSlice.MappedView mapped = allocateMapped(size, usage | GpuBuffer.USAGE_COPY_SRC)) {
+            long offset = 0;
+            for (ByteBuffer source : data) {
+                mapped.data().put(Math.toIntExact(offset), source, source.position(), source.remaining());
+                offset += source.remaining();
+                offset += (stride - offset % stride) % stride;
+            }
+            return mapped.slice();
+        }
     }
 
     @Override
-    public GpuBufferSlice uploadGpu(List<ByteBuffer> data, long alignment, int usage, long lifetime, long flags) {
-        return this.uploadStaging(data, alignment, usage, lifetime, flags);
+    public GpuBufferSlice uploadGpu(List<ByteBuffer> data, long alignment, int usage, long minimumAllocation, long elementSize) {
+        return this.uploadStaging(data, alignment, usage, minimumAllocation, elementSize);
     }
 
     @Override
@@ -65,7 +75,7 @@ public class VkTransientMemory implements TransientMemory {
     }
 
     private GpuBufferSlice.MappedView allocateMapped(long size, int usage) {
-        GpuBuffer buffer = this.device.createBuffer((java.util.function.Supplier<String>) null, usage, size);
-        return buffer.map(true, false);
+        GpuBuffer buffer = this.device.createBuffer(null, usage | GpuBuffer.USAGE_MAP_WRITE, size);
+        return buffer.map(false, true);
     }
 }

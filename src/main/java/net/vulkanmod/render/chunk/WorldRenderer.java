@@ -116,6 +116,7 @@ public class WorldRenderer {
     IndirectBuffer[] indirectBuffers;
 
     private long terrainSampler;
+    private static final java.util.Set<String> VKMOD$WORLD_SEEN = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     private final List<Runnable> onAllChangedCallbacks = new ObjectArrayList<>();
 
@@ -354,6 +355,9 @@ public class WorldRenderer {
 
         Renderer renderer = Renderer.getInstance();
         GraphicsPipeline pipeline = PipelineManager.getTerrainShader(renderType);
+        if (VKMOD$WORLD_SEEN.add(String.valueOf(renderType))) {
+            Initializer.LOGGER.info("[vkworld] terrain renderType={} pipeline={}", renderType, pipeline);
+        }
         renderer.bindGraphicsPipeline(pipeline);
 
         TextureManager textureManager = Minecraft.getInstance().getTextureManager();

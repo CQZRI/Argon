@@ -81,10 +81,9 @@ public abstract class VRenderSystem {
         if (rendererInitAttempted) {
             return;
         }
-        rendererInitAttempted = true;
-
         Vulkan.initVulkan(window);
         net.vulkanmod.vulkan.Renderer.initRenderer();
+        rendererInitAttempted = true;
 
         setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
     }

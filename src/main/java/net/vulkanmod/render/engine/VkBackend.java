@@ -31,7 +31,8 @@ public class VkBackend implements GpuBackend {
     public GpuDevice createDevice(long handle, ShaderSource shaderSource, GpuDebugOptions debugOptions,
                                   Runnable criticalShaderLoader) throws BackendCreationException {
         try {
-            net.vulkanmod.vulkan.Vulkan.initVulkan(handle);
+            VRenderSystem.setWindow(handle);
+            VRenderSystem.initRenderer();
             if (net.vulkanmod.vulkan.VkOptions.probes()) {
                 net.vulkanmod.vulkan.DebugProbes.runNativeProbes();
             }

@@ -16,6 +16,19 @@ public class ChunkStatusMap {
         INSTANCE = new ChunkStatusMap(renderDistance);
     }
 
+    /** 惰性获取：数据包可能在 WorldRenderer.setLevel 之前到达。 */
+    public static ChunkStatusMap instance() {
+        if (INSTANCE == null) {
+            int distance = 8;
+            try {
+                distance = net.minecraft.client.Minecraft.getInstance().options.getEffectiveRenderDistance();
+            } catch (Throwable ignored) {
+            }
+            INSTANCE = new ChunkStatusMap(distance);
+        }
+        return INSTANCE;
+    }
+
     private final Long2ByteOpenHashMap map;
 
     public ChunkStatusMap(int renderDistance) {

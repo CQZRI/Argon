@@ -245,7 +245,7 @@ public class Renderer {
 
         drawer.resetBuffers(currentFrame);
 
-        WorldRenderer.getInstance().uploadSections();
+        if (WorldRenderer.getInstance() != null) WorldRenderer.getInstance().uploadSections();
         UploadManager.INSTANCE.submitUploads();
     }
 
@@ -519,6 +519,10 @@ public class Renderer {
      * 由 surface.present() 调用：把已提交的帧呈现到窗口（Metallum 式接口：呈现由 surface 掌握）。
      */
     public void presentFrame() {
+        presentFrame(false);
+    }
+
+    public void presentFrame(boolean flipWindowY) {
         if (!this.vkmod$hasPendingPresent) {
             return;
         }
@@ -532,12 +536,12 @@ public class Renderer {
 
                 if (swapChain.vkmod$isOffscreen) {
                     if (VkOptions.cpuPresent()) {
-                        vkResult = AndroidPresenter.cpuPresent(swapChain, imageIndex) ? VK_SUCCESS : VK_ERROR_UNKNOWN;
+                        vkResult = AndroidPresenter.cpuPresent(swapChain, imageIndex, flipWindowY) ? VK_SUCCESS : VK_ERROR_UNKNOWN;
                     } else if (net.vulkanmod.config.Platform.isAndroid()) {
-                        AndroidPresenter.blitPresent(swapChain, imageIndex);
+                        AndroidPresenter.blitPresent(swapChain, imageIndex, flipWindowY);
                     }
                 } else if (net.vulkanmod.config.Platform.isAndroid() && swapChain.getId() == 0L) {
-                    AndroidPresenter.blitPresent(swapChain, imageIndex);
+                    AndroidPresenter.blitPresent(swapChain, imageIndex, flipWindowY);
                     vkResult = net.vulkanmod.vulkan.jni.VkNativeBridge.presentImage(
                             imageIndex, renderFinishedSemaphores.get(imageIndex));
                 } else {
@@ -755,7 +759,7 @@ public class Renderer {
     }
 
     public void cleanUpResources() {
-        WorldRenderer.getInstance().cleanUp();
+        if (WorldRenderer.getInstance() != null) WorldRenderer.getInstance().cleanUp();
         destroySyncObjects();
 
         drawer.cleanUpResources();

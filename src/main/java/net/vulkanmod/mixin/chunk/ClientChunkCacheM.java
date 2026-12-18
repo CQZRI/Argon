@@ -26,12 +26,12 @@ public class ClientChunkCacheM {
     private void setChunkStatus(int x, int z, FriendlyByteBuf friendlyByteBuf, Map<Heightmap.Types, long[]> map,
                                 Consumer<ClientboundLevelChunkPacketData.BlockEntityTagOutput> consumer,
                                 CallbackInfoReturnable<LevelChunk> cir) {
-        ChunkStatusMap.INSTANCE.setChunkStatus(x, z, ChunkStatusMap.DATA_READY);
+        ChunkStatusMap.instance().setChunkStatus(x, z, ChunkStatusMap.DATA_READY);
     }
 
     @Inject(method = "drop", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/client/multiplayer/ClientChunkCache$Storage;drop(ILnet/minecraft/world/level/chunk/LevelChunk;)V"))
     private void resetChunkStatus(ChunkPos chunkPos, CallbackInfo ci) {
-        ChunkStatusMap.INSTANCE.resetChunkStatus(chunkPos.x(), chunkPos.z(), ChunkStatusMap.DATA_READY);
+        ChunkStatusMap.instance().resetChunkStatus(chunkPos.x(), chunkPos.z(), ChunkStatusMap.DATA_READY);
     }
 }

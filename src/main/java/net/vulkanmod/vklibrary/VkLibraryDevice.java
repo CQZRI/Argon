@@ -179,7 +179,8 @@ public final class VkLibraryDevice implements GpuDeviceBackend {
         String driverVersion = context.properties().vendorID() == 0x10DE
                 ? (driver >>> 22) + "." + ((driver >>> 14) & 0xFF) + "." + ((driver >>> 6) & 0xFF)
                 : VK_VERSION_MAJOR(driver) + "." + VK_VERSION_MINOR(driver) + "." + VK_VERSION_PATCH(driver);
-        return VK_VERSION_MAJOR(VK_API_VERSION_1_1) + "." + VK_VERSION_MINOR(VK_API_VERSION_1_1)
+        int instanceApi = context.isShared() ? org.lwjgl.vulkan.VK12.VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
+        return VK_VERSION_MAJOR(instanceApi) + "." + VK_VERSION_MINOR(instanceApi)
                 + " (device " + VK_VERSION_MAJOR(deviceApi) + "." + VK_VERSION_MINOR(deviceApi) + "."
                 + VK_VERSION_PATCH(deviceApi) + ") driver " + driverVersion
                 + " VkLibrary " + VkLibraryVersion.get();
@@ -235,6 +236,8 @@ public final class VkLibraryDevice implements GpuDeviceBackend {
         if (window == 0) throw new IllegalArgumentException("window must be valid");
         return new VkLibraryGpuSurface(this, window);
     }
+    VkLibraryCommandEncoder encoder() { return commandEncoder; }
+
     @Override public CommandEncoderBackend createCommandEncoder() { ensureOpen(); return commandEncoder; }
     @Override public GpuSampler createSampler(AddressMode u, AddressMode v, FilterMode min, FilterMode mag, int anisotropy, OptionalDouble maxLod) {
         ensureOpen(); return new VkLibraryGpuSampler(this, u, v, min, mag, anisotropy, maxLod);
@@ -267,10 +270,27 @@ public final class VkLibraryDevice implements GpuDeviceBackend {
     }
     @Override public List<String> getLastDebugMessages() { return List.of(); }
     @Override public boolean isDebuggingEnabled() { return false; }
+    private static final java.util.concurrent.atomic.AtomicInteger VKMOD$PIPE_COUNT = new java.util.concurrent.atomic.AtomicInteger();
+
     @Override public CompiledRenderPipeline precompilePipeline(RenderPipeline pipeline, ShaderSource source) {
+        if (VKMOD$PIPE_COUNT.incrementAndGet() <= 60) {
+            System.getLogger(VkLibraryDevice.class.getName()).log(System.Logger.Level.INFO,
+                    "[vkpipeline] compile " + pipeline.getLocation());
+        }
         ensureOpen();
-        return pipelines.computeIfAbsent(pipeline,
-                ignored -> new VkLibraryRenderPipeline(this, pipeline, source == null ? shaderSource : source));
+        try {
+            CompiledRenderPipeline compiled = pipelines.computeIfAbsent(pipeline,
+                    ignored -> new VkLibraryRenderPipeline(this, pipeline, source == null ? shaderSource : source));
+            if (VKMOD$PIPE_COUNT.get() <= 60) {
+                System.getLogger(VkLibraryDevice.class.getName()).log(System.Logger.Level.INFO,
+                        "[vkpipeline] ok " + pipeline.getLocation());
+            }
+            return compiled;
+        } catch (Throwable failure) {
+            System.getLogger(VkLibraryDevice.class.getName()).log(System.Logger.Level.ERROR,
+                    "[vkpipeline] FAILED " + pipeline.getLocation() + " -> " + failure);
+            throw failure;
+        }
     }
 
     synchronized String shaderText(Identifier id, ShaderType type, ShaderSource preferredSource) {
@@ -306,13 +326,21 @@ public final class VkLibraryDevice implements GpuDeviceBackend {
         // old handles must not survive.
         descriptorCache.invalidateAll();
     }
-    @Override public GpuQueryPool createTimestampQueryPool(int size) { return new VkLibraryQueryPool(context, size); }
-    @Override public long getTimestampNow() { return System.nanoTime(); }
+    @Override public GpuQueryPool createTimestampQueryPool(int size) {
+        ensureOpen();
+        return new VkLibraryQueryPool(this, size);
+    }
+    @Override public long getTimestampNow() {
+        ensureOpen();
+        return commandEncoder.timestampNow();
+    }
     @Override public DeviceInfo getDeviceInfo() { return deviceInfo; }
 
     private void ensureOpen() { if (closed) throw new IllegalStateException("VkLibrary device is closed"); }
     @Override public synchronized void close() {
-        if (closed) return; closed = true;
+        if (closed) return;
+        closed = true;
+        if (context.isShared()) vkDeviceWaitIdle(context.device());
         commandEncoder.destroy();
         releaseWrappedTextures();
         if (INSTANCE == this) INSTANCE = null;

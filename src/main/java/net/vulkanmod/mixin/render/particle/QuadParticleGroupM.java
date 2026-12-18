@@ -17,11 +17,12 @@ public class QuadParticleGroupM {
     @WrapOperation(method = "extractRenderState",
                    at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/culling/Frustum;pointInFrustum(DDD)Z"))
     private boolean particleWithinSections(Frustum instance, double x, double y, double z, Operation<Boolean> original) {
-        return !cull(WorldRenderer.getInstance(), x, y, z) && instance.pointInFrustum(x,y, z);
+        return !cull(WorldRenderer.getInstance(), x, y, z) && original.call(instance, x, y, z);
     }
 
     @Unique
     private static boolean cull(WorldRenderer worldRenderer, double x, double y, double z) {
+        if (worldRenderer == null || worldRenderer.getSectionGrid() == null) return false;
         RenderSection section = worldRenderer.getSectionGrid().getSectionAtBlockPos((int) x, (int) y, (int) z);
         return section != null && section.getLastFrame() != worldRenderer.getLastFrame();
     }

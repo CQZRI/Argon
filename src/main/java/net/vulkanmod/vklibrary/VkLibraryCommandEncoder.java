@@ -295,7 +295,7 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
                 attachments.get(0).aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).colorAttachment(0);
                 attachments.get(0).clearValue().color()
                         .float32(stack.floats(value.x(), value.y(), value.z(), value.w()));
-                attachments.get(1).aspectMask(VkLibraryVk.aspect(depthTexture.getFormat()));
+                attachments.get(1).aspectMask(VK_IMAGE_ASPECT_DEPTH_BIT);
                 attachments.get(1).clearValue().depthStencil().depth((float) depthValue).stencil(0);
                 vkCmdClearAttachments(commandBuffer, attachments, rect);
             } finally {
@@ -309,10 +309,20 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
             clearExternal(texture, null, value);
             return;
         }
+        clearDepthStencil(texture, VK_IMAGE_ASPECT_DEPTH_BIT, (float) value, 0);
+    }
+
+    // NeoForge 26.2 extends CommandEncoderBackend with this method.
+    public void clearStencilTexture(GpuTexture target, int value) {
+        if (!target.getFormat().hasStencilAspect()) throw new IllegalArgumentException("Texture has no stencil");
+        clearDepthStencil(texture(target), VK_IMAGE_ASPECT_STENCIL_BIT, 0, value);
+    }
+
+    private void clearDepthStencil(VkLibraryGpuTexture texture, int aspect, float depth, int stencil) {
         transition(texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         try (MemoryStack stack = stackPush()) {
-            VkClearDepthStencilValue clear = VkClearDepthStencilValue.calloc(stack).depth((float)value).stencil(0);
-            VkImageSubresourceRange range = VkImageSubresourceRange.calloc(stack).aspectMask(VkLibraryVk.aspect(texture.getFormat()))
+            VkClearDepthStencilValue clear = VkClearDepthStencilValue.calloc(stack).depth(depth).stencil(stencil);
+            VkImageSubresourceRange range = VkImageSubresourceRange.calloc(stack).aspectMask(aspect)
                     .baseMipLevel(0).levelCount(texture.getMipLevels()).baseArrayLayer(0).layerCount(texture.getDepthOrLayers());
             vkCmdClearDepthStencilImage(commandBuffer, texture.handle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clear, range);
         }
@@ -436,7 +446,45 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
         return serial <= completedSerial;
     }
     @Override public void writeTimestamp(GpuQueryPool pool, int index) {
-        vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ((VkLibraryQueryPool)pool).handle(), index);
+        ((VkLibraryQueryPool) pool).record(commandBuffer, index, recordingSerial);
+    }
+
+    // Sample the graphics queue's timestamp domain without submitting the caller's open pass.
+    long timestampNow() {
+        try (MemoryStack stack = stackPush()) {
+            VkCommandBufferAllocateInfo allocation = VkCommandBufferAllocateInfo.calloc(stack).sType$Default()
+                    .commandPool(context.commandPool()).level(VK_COMMAND_BUFFER_LEVEL_PRIMARY).commandBufferCount(1);
+            PointerBuffer out = stack.mallocPointer(1);
+            check(vkAllocateCommandBuffers(context.device(), allocation, out), "vkAllocateCommandBuffers(timestamp)");
+            VkCommandBuffer command = new VkCommandBuffer(out.get(0), context.device());
+            LongBuffer handle = stack.mallocLong(1);
+            long pool = NULL;
+            long fence = NULL;
+            try {
+                VkQueryPoolCreateInfo info = VkQueryPoolCreateInfo.calloc(stack).sType$Default()
+                        .queryType(VK_QUERY_TYPE_TIMESTAMP).queryCount(1);
+                check(vkCreateQueryPool(context.device(), info, null, handle), "vkCreateQueryPool(timestamp)");
+                pool = handle.get(0);
+                check(vkCreateFence(context.device(), VkFenceCreateInfo.calloc(stack).sType$Default(), null, handle),
+                        "vkCreateFence(timestamp)");
+                fence = handle.get(0);
+                check(vkBeginCommandBuffer(command, VkCommandBufferBeginInfo.calloc(stack).sType$Default()
+                        .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)), "vkBeginCommandBuffer(timestamp)");
+                vkCmdResetQueryPool(command, pool, 0, 1);
+                vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 0);
+                check(vkEndCommandBuffer(command), "vkEndCommandBuffer(timestamp)");
+                VkSubmitInfo submit = VkSubmitInfo.calloc(stack).sType$Default().pCommandBuffers(stack.pointers(command));
+                check(vkQueueSubmit(context.graphicsQueue(), submit, fence), "vkQueueSubmit(timestamp)");
+                check(vkWaitForFences(context.device(), fence, true, -1L), "vkWaitForFences(timestamp)");
+                check(vkGetQueryPoolResults(context.device(), pool, 0, 1, handle, Long.BYTES, VK_QUERY_RESULT_64_BIT),
+                        "vkGetQueryPoolResults(timestamp)");
+                return handle.get(0);
+            } finally {
+                if (fence != NULL) vkDestroyFence(context.device(), fence, null);
+                if (pool != NULL) vkDestroyQueryPool(context.device(), pool, null);
+                vkFreeCommandBuffers(context.device(), context.commandPool(), command);
+            }
+        }
     }
 
     private static void checkTextureRegion(GpuTexture texture, int mip, int layer, int x, int y, int width, int height) {
@@ -541,9 +589,5 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
         if ((usage & GpuBuffer.USAGE_COPY_DST) != 0) access |= VK_ACCESS_TRANSFER_WRITE_BIT;
         if ((usage & GpuBuffer.USAGE_MAP_READ) != 0) access |= VK_ACCESS_HOST_READ_BIT;
         return access == 0 ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT : access;
-    }
-
-    public void clearStencilTexture(com.mojang.blaze3d.textures.GpuTexture texture, int value) {
-        throw new UnsupportedOperationException();
     }
 }

@@ -207,7 +207,14 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
                 .layerCount(1).viewMask(0).pColorAttachments(colorAttachments);
         rendering.renderArea().offset().set(area.x(), area.y());
         rendering.renderArea().extent().set(area.width(), area.height());
-        if (depthAttachment != null) rendering.pDepthAttachment(depthAttachment);
+        if (depthAttachment != null) {
+            rendering.pDepthAttachment(depthAttachment);
+            if (depthView.texture().getFormat().hasStencilAspect()) {
+                rendering.pStencilAttachment(VkRenderingAttachmentInfo.calloc(stack).sType$Default()
+                        .imageView(depthView.handle()).imageLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                        .loadOp(VK_ATTACHMENT_LOAD_OP_LOAD).storeOp(VK_ATTACHMENT_STORE_OP_STORE));
+            }
+        }
         vkCmdBeginRenderingKHR(encoder.commandBuffer(), rendering);
     }
 
@@ -280,6 +287,10 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         if (context.dynamicRendering()) vkCmdEndRenderingKHR(encoder.commandBuffer());
         else vkCmdEndRenderPass(encoder.commandBuffer());
         transitionSampledTextures();
+        resumeAttachments();
+    }
+
+    private void resumeAttachments() {
         try (MemoryStack stack = stackPush()) {
             if (context.dynamicRendering()) beginDynamic(stack, true);
             else beginLegacy(stack, true);
@@ -314,11 +325,28 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         if (!next.isValid()) throw new IllegalStateException("Pipeline is invalid: " + pipeline.getLocation());
         if (this.pipeline == next) return;
         this.pipeline = next;
+        this.currentPipelineName = String.valueOf(pipeline.getLocation());
         descriptorProbe = null;
         if (begun) recordPipelineBind();
         descriptorsDirty = true;
     }
+    private static volatile int diagFrame;
+    private static final java.util.Set<String> diagSeen = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private String currentPipelineName = "?";
+
+    public static void nextDiagFrame() {
+        diagFrame++;
+    }
+
     @Override public void bindTexture(String name, GpuTextureView texture, GpuSampler sampler) {
+        if (texture != null) {
+            String vkmod$type = ((VkLibraryGpuTextureView) texture).viewTypeName();
+            if (diagSeen.add("bind:" + currentPipelineName + ":" + name + ":" + vkmod$type)) {
+                System.getLogger(VkLibraryRenderPass.class.getName()).log(System.Logger.Level.INFO,
+                        "[vkbind] f" + diagFrame + " pipe=" + currentPipelineName + " " + name
+                                + " type=" + vkmod$type + " layers=" + texture.texture().getDepthOrLayers());
+            }
+        }
         if ((texture == null) != (sampler == null)) throw new IllegalArgumentException("Texture and sampler must both be null or non-null");
         if (texture == null) {
             if (textures.remove(name) == null) return;
@@ -361,6 +389,14 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         state.indexBuffer(((VkLibraryGpuBuffer) buffer).handle(), vkType);
     }
     @Override public void drawIndexed(int indexCount, int instanceCount, int firstIndex, int baseVertex, int firstInstance) {
+        if (diagSeen.add("draw:" + currentPipelineName)) {
+            TextureBinding sampler0 = textures.get("Sampler0");
+            String vkmod$s0 = sampler0 == null ? "none" : sampler0.view.viewTypeName();
+            System.getLogger(VkLibraryRenderPass.class.getName()).log(System.Logger.Level.INFO,
+                    "[vkdraw] f" + diagFrame + " pipe=" + currentPipelineName
+                            + " idx=" + indexCount + " inst=" + instanceCount
+                            + " first=" + firstIndex + " Sampler0=" + vkmod$s0);
+        }
         pushDescriptors();
         vkCmdDrawIndexed(encoder.commandBuffer(), indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
     }
@@ -401,7 +437,10 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
             vkCmdDrawIndexed(commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
         }
     }
-    @Override public void multiDrawIndexed(PointerBuffer buffers, IntBuffer counts, IntBuffer baseVertices, int instanceCount) { unsupported(); }
+    @Override public void multiDrawIndexed(PointerBuffer firstIndexOffsets, IntBuffer indexCounts,
+                                            IntBuffer vertexOffsets, int drawCount) {
+        throw new UnsupportedOperationException("Vulkan does not support multiDrawDirectSeparate");
+    }
     @Override public void drawIndexedIndirect(GpuBufferSlice buffer, int count) {
         if (count <= 0) return;
         long bytes = (long) count * VkDrawIndexedIndirectCommand.SIZEOF;
@@ -449,11 +488,32 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         }
     }
     @Override public void draw(int vertexCount, int instanceCount, int firstVertex, int firstInstance) {
+        if (diagSeen.add("drawv:" + currentPipelineName)) {
+            System.getLogger(VkLibraryRenderPass.class.getName()).log(System.Logger.Level.INFO,
+                    "[vkdraw-v] f" + diagFrame + " pipe=" + currentPipelineName
+                            + " verts=" + vertexCount + " inst=" + instanceCount);
+        }
         pushDescriptors();
         vkCmdDraw(encoder.commandBuffer(), vertexCount, instanceCount, firstVertex, firstInstance);
     }
-    @Override public void multiDraw(IntBuffer counts, int firstInstance, int instanceCount, int firstVertex) { unsupported(); }
-    @Override public void multiDraw(IntBuffer counts, IntBuffer firstVertices, int instanceCount) { unsupported(); }
+    @Override public void multiDraw(IntBuffer drawParameters, int instanceCount, int firstInstance, int drawCount) {
+        if (drawCount <= 0) return;
+        // The interleaved feature covers both indexed and non-indexed variants.
+        // Each VkMultiDrawInfoEXT contains firstVertex followed by vertexCount.
+        if (drawCount > drawParameters.remaining() / 2) {
+            throw new IllegalArgumentException("Not enough vertex draw records for " + drawCount + " draws");
+        }
+        pushDescriptors();
+        VkCommandBuffer command = encoder.commandBuffer();
+        int at = drawParameters.position();
+        for (int draw = 0; draw < drawCount; draw++, at += 2) {
+            vkCmdDraw(command, drawParameters.get(at + 1), instanceCount, drawParameters.get(at), firstInstance);
+        }
+    }
+
+    @Override public void multiDraw(IntBuffer firstVertices, IntBuffer vertexCounts, int drawCount) {
+        throw new UnsupportedOperationException("Vulkan does not support multiDrawDirectSeparate");
+    }
     @Override public void drawIndirect(GpuBufferSlice buffer, int count) {
         if (count <= 0) return;
         if ((long) count * VkDrawIndirectCommand.SIZEOF > buffer.length()) {
@@ -471,7 +531,20 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
             }
         }
     }
-    @Override public void writeTimestamp(GpuQueryPool pool, int index) { encoder.writeTimestamp(pool, index); }
+    @Override public void writeTimestamp(GpuQueryPool pool, int index) {
+        // A command-buffer query reset cannot run inside a Vulkan render pass.
+        if (!begun) {
+            encoder.writeTimestamp(pool, index);
+            return;
+        }
+        if (context.dynamicRendering()) vkCmdEndRenderingKHR(encoder.commandBuffer());
+        else vkCmdEndRenderPass(encoder.commandBuffer());
+        try {
+            encoder.writeTimestamp(pool, index);
+        } finally {
+            resumeAttachments();
+        }
+    }
 
     private static VkLibraryGpuTextureView view(GpuTextureView view) { return (VkLibraryGpuTextureView) view; }
 
@@ -598,8 +671,6 @@ final class VkLibraryRenderPass implements RenderPassBackend, VkLibraryVulkanPas
         if (slice.buffer().isClosed()) throw new IllegalStateException("Uniform buffer is closed: " + name);
         return slice;
     }
-
-    private static void unsupported() { throw new UnsupportedOperationException("VkLibrary graphics pipeline binding is not initialized"); }
 
     // Also used by loaders which extend the vanilla 26.2 pass interface.
     public void setViewport(int x, int y, int width, int height) {

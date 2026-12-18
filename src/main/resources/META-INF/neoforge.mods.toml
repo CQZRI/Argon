@@ -4,9 +4,9 @@ license = "LGPL-3.0"
 
 [[mods]]
 modId = "vulkanmod"
-version = "0.6.8+26.2-dev"
+version = "0.6.8+26.2-dev.2"
 displayName = "VkLibrary"
-logoFile = "icon.png"
+logoFile = "assets/vulkanmod/icon.png"
 authors = "Collateral, DeepSeek, cqzrl"
 description = '''
 高性能 Vulkan 渲染路径，面向不支持官方 Vulkan 能力要求的设备（移动 GPU / 老显卡）。非 VulkanMod 分叉。
@@ -24,6 +24,13 @@ modId = "fabric_api"
 type = "optional"
 versionRange = "[0,)"
 ordering = "BEFORE"
+side = "CLIENT"
+
+[[dependencies.vulkanmod]]
+modId = "sodium"
+type = "required"
+versionRange = "[0.9.1,)"
+ordering = "NONE"
 side = "CLIENT"
 
 [[dependencies.vulkanmod]]

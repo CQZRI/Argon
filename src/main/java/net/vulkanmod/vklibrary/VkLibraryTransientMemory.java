@@ -71,14 +71,15 @@ final class VkLibraryTransientMemory implements TransientMemory {
         this.encoder = encoder;
     }
 
-    @Override public ByteBuffer allocateCpu(long size, long alignment, long submitIndex, long lifetime) {
+    @Override public ByteBuffer allocateCpu(long size, long alignment, long minimumAllocation, long elementSize) {
         if (size < 0 || size > Integer.MAX_VALUE) throw new IllegalArgumentException("Invalid CPU allocation size");
         long boundary = Math.max(1, alignment);
-        if (lifetime == 1 && size > 0 && size <= CPU_ARENA_BYTES && boundary <= CPU_ARENA_BYTES) {
+        if (size > 0 && size <= CPU_ARENA_BYTES && boundary <= CPU_ARENA_BYTES) {
             if (cpuArena == null) cpuArena = MemoryUtil.memAlloc(CPU_ARENA_BYTES);
             long base = MemoryUtil.memAddress(cpuArena);
             long start = alignUp(base + cpuOffset, boundary);
             long offset = start - base;
+            size = fitAllocation(size, minimumAllocation, elementSize, CPU_ARENA_BYTES - offset);
             if (offset <= CPU_ARENA_BYTES - size) {
                 cpuOffset = (int) (offset + size);
                 return MemoryUtil.memByteBuffer(start, (int) size);
@@ -94,35 +95,35 @@ final class VkLibraryTransientMemory implements TransientMemory {
     }
 
     @Override public GpuBufferSlice.MappedView allocateStaging(long size, long alignment, int usage,
-                                                               long submitIndex, long lifetime) {
-        return allocateMapped(size, alignment);
+                                                               long minimumAllocation, long elementSize) {
+        return allocateMapped(size, alignment, minimumAllocation, elementSize);
     }
 
     @Override public GpuBufferSlice allocateGpu(long size, long alignment, int usage,
-                                                long submitIndex, long lifetime) {
-        return allocateDeviceLocal(size, alignment);
+                                                long minimumAllocation, long elementSize) {
+        return allocateDeviceLocal(size, alignment, minimumAllocation, elementSize);
     }
 
     @Override public GpuBufferSlice.MappedView allocateGpuMapped(long size, long alignment, int usage,
-                                                                 long submitIndex, long lifetime) {
-        return allocateMapped(size, alignment);
+                                                                 long minimumAllocation, long elementSize) {
+        return allocateMapped(size, alignment, minimumAllocation, elementSize);
     }
 
     @Override public GpuBufferSlice uploadStaging(List<ByteBuffer> sources, long alignment, int usage,
-                                                  long submitIndex, long lifetime) {
-        return uploadMapped(sources, alignment);
+                                                  long minimumAllocation, long elementSize) {
+        return uploadMapped(sources, alignment, minimumAllocation, elementSize);
     }
 
     GpuBufferSlice uploadStaging(ByteBuffer source, long alignment) {
-        GpuBufferSlice.MappedView allocation = allocateMapped(source.remaining(), alignment);
+        GpuBufferSlice.MappedView allocation = allocateMapped(source.remaining(), alignment, source.remaining(), 1);
         // Absolute bulk copy accepts heap, direct and read-only sources without advancing them.
         allocation.data().put(0, source, source.position(), source.remaining());
         return allocation.slice();
     }
 
     @Override public GpuBufferSlice uploadGpu(List<ByteBuffer> sources, long alignment, int usage,
-                                              long submitIndex, long lifetime) {
-        GpuBufferSlice staging = uploadMapped(sources, alignment);
+                                              long minimumAllocation, long elementSize) {
+        GpuBufferSlice staging = uploadMapped(sources, alignment, minimumAllocation, elementSize);
         GpuBufferSlice destination = allocateDeviceLocal(staging.length(), alignment);
         encoder.copyToBuffer(staging, destination);
         return destination;
@@ -161,11 +162,22 @@ final class VkLibraryTransientMemory implements TransientMemory {
         return null;
     }
 
-    private GpuBufferSlice.MappedView allocateMapped(long size, long alignment) {
+    // 26.2 may use the tail of a block for fewer whole elements when the caller
+    // permits a partial allocation. A full-size request is never truncated.
+    private static long fitAllocation(long size, long minimumAllocation, long elementSize, long available) {
+        if (available >= size || available <= 0 || available < minimumAllocation || elementSize <= 0) return size;
+        long whole = available - available % elementSize;
+        return whole > 0 && whole >= minimumAllocation ? whole : size;
+    }
+
+    private GpuBufferSlice.MappedView allocateMapped(long size, long alignment, long minimumAllocation, long elementSize) {
         if (size <= 0 || size > Integer.MAX_VALUE) throw new IllegalArgumentException("Invalid mapped allocation size");
         long requiredAlignment = Math.max(1, alignment);
         MappedBlock block = mappedBlockIndex < 0 ? null : mappedBlocks.get(mappedBlockIndex);
         long offset = block == null ? 0 : alignUp(block.offset, requiredAlignment);
+        if (block != null && size <= BLOCK_SIZE) {
+            size = fitAllocation(size, minimumAllocation, elementSize, block.buffer.size() - offset);
+        }
         if (block == null || size > block.buffer.size() - offset) {
             int nextIndex = mappedBlockIndex + 1;
             block = takeBlock(mappedBlocks, nextIndex, size);
@@ -192,10 +204,17 @@ final class VkLibraryTransientMemory implements TransientMemory {
     }
 
     private GpuBufferSlice allocateDeviceLocal(long size, long alignment) {
+        return allocateDeviceLocal(size, alignment, size, 1);
+    }
+
+    private GpuBufferSlice allocateDeviceLocal(long size, long alignment, long minimumAllocation, long elementSize) {
         if (size <= 0) throw new IllegalArgumentException("Invalid GPU allocation size");
         long requiredAlignment = Math.max(1, alignment);
         GpuBlock block = gpuBlockIndex < 0 ? null : gpuBlocks.get(gpuBlockIndex);
         long offset = block == null ? 0 : alignUp(block.offset, requiredAlignment);
+        if (block != null && size <= BLOCK_SIZE) {
+            size = fitAllocation(size, minimumAllocation, elementSize, block.buffer.size() - offset);
+        }
         if (block == null || size > block.buffer.size() - offset) {
             int nextIndex = gpuBlockIndex + 1;
             block = takeBlock(gpuBlocks, nextIndex, size);
@@ -213,16 +232,21 @@ final class VkLibraryTransientMemory implements TransientMemory {
         return block.buffer.slice(offset, size);
     }
 
-    private GpuBufferSlice uploadMapped(List<ByteBuffer> sources, long alignment) {
+    private GpuBufferSlice uploadMapped(List<ByteBuffer> sources, long alignment,
+                                        long minimumAllocation, long elementSize) {
+        long boundary = Math.max(1, alignment);
         long size = 0;
-        for (ByteBuffer source : sources) size = Math.addExact(size, source.remaining());
-        GpuBufferSlice.MappedView allocation = allocateMapped(size, alignment);
-        ByteBuffer destination = allocation.data();
-        int offset = 0;
         for (ByteBuffer source : sources) {
-            int length = source.remaining();
-            destination.put(offset, source, source.position(), length);
-            offset += length;
+            size = alignUp(Math.addExact(size, source.remaining()), boundary);
+        }
+        GpuBufferSlice.MappedView allocation = allocateMapped(size, boundary, minimumAllocation, elementSize);
+        ByteBuffer destination = allocation.data();
+        long offset = 0;
+        for (ByteBuffer source : sources) {
+            if (offset >= destination.capacity()) break;
+            int length = Math.min(source.remaining(), destination.capacity() - (int) offset);
+            destination.put((int) offset, source, source.position(), length);
+            offset = alignUp(offset + length, boundary);
         }
         return allocation.slice();
     }

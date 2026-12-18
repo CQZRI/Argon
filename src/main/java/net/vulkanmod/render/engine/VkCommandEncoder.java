@@ -560,9 +560,22 @@ public class VkCommandEncoder implements CommandEncoderBackend {
         }
     }
 
-    @Override
-    public void clearStencilTexture(GpuTexture gpuTexture, int value) {
-        throw new UnsupportedOperationException();
+    // NeoForge adds this operation to the vanilla command encoder.
+    public void clearStencilTexture(GpuTexture texture, int value) {
+        if (inRenderPass) throw new IllegalStateException("Cannot clear stencil during a render pass");
+        if (!texture.getFormat().hasStencilAspect()) throw new IllegalArgumentException("Texture has no stencil");
+        Renderer.getInstance().endRenderPass();
+        VulkanImage image = ((VkGpuTexture) texture).getVulkanImage();
+        VkCommandBuffer command = Renderer.getCommandBuffer();
+        try (MemoryStack stack = stackPush()) {
+            int layout = image.getCurrentLayout();
+            image.transitionImageLayout(stack, command, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            var range = org.lwjgl.vulkan.VkImageSubresourceRange.calloc(stack).aspectMask(VK_IMAGE_ASPECT_STENCIL_BIT)
+                    .levelCount(texture.getMipLevels()).layerCount(texture.getDepthOrLayers());
+            var clear = org.lwjgl.vulkan.VkClearDepthStencilValue.calloc(stack).stencil(value);
+            vkCmdClearDepthStencilImage(command, image.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clear, range);
+            if (layout != VK_IMAGE_LAYOUT_UNDEFINED) image.transitionImageLayout(stack, command, layout);
+        }
     }
 
     @Override
@@ -988,25 +1001,13 @@ public class VkCommandEncoder implements CommandEncoderBackend {
                                 @Nullable IndexType indexType, RenderPipeline renderPipeline, int instanceCount, int firstInstance)
     {
         Renderer.vkmod$drawCalls++;
-        if (instanceCount < 1) {
-            instanceCount = 1;
-        }
-        if (vertexOffset < 0) {
-            vertexOffset = 0;
-        }
+        if (instanceCount == 0 || vertexCount == 0) return;
 
         VkCommandBuffer vkCommandBuffer = Renderer.getCommandBuffer();
         VkGpuBuffer vertexBuffer = (VkGpuBuffer)renderPass.vertexBuffers[0];
         try (MemoryStack stack = stackPush()) {
-            for (int slot = 0; slot < renderPass.vertexBuffers.length; slot++) {
-                VkGpuBuffer vkmod$vb = (VkGpuBuffer) renderPass.vertexBuffers[slot];
-                if (vkmod$vb != null) {
-                    VK11.vkCmdBindVertexBuffers(vkCommandBuffer, slot,
-                            stack.longs(vkmod$vb.buffer.getId()), stack.longs(vkmod$vb.offset));
-                }
-            }
-
-            if (renderPass.indexBuffer != null) {
+            bindVertexBuffers(renderPass, vkCommandBuffer, stack);
+            if (indexType != null && renderPass.indexBuffer != null) {
                 VkGpuBuffer indexBuffer = (VkGpuBuffer)renderPass.indexBuffer;
 
                 int vkIndexType = switch (indexType) {
@@ -1046,6 +1047,16 @@ public class VkCommandEncoder implements CommandEncoderBackend {
         }
     }
 
+    private static void bindVertexBuffers(VkRenderPass pass, VkCommandBuffer command, MemoryStack stack) {
+        for (int slot = 0; slot < pass.vertexBuffers.length; slot++) {
+            VkGpuBuffer buffer = (VkGpuBuffer) pass.vertexBuffers[slot];
+            if (buffer != null) {
+                VK11.vkCmdBindVertexBuffers(command, slot, stack.longs(buffer.buffer.getId()),
+                        stack.longs(buffer.offset + pass.vertexOffsets[slot]));
+            }
+        }
+    }
+
     protected void executeIndirectDraw(VkRenderPass renderPass, GpuBufferSlice commands, int drawCount, boolean indexed) {
         if (renderPass.vkmod$skipDraws) {
             return;
@@ -1055,11 +1066,8 @@ public class VkCommandEncoder implements CommandEncoderBackend {
             return;
         }
         VkCommandBuffer cmd = Renderer.getCommandBuffer();
-        VkGpuBuffer vertexBuffer = (VkGpuBuffer) renderPass.vertexBuffers[0];
         try (MemoryStack stack = stackPush()) {
-            if (vertexBuffer != null) {
-                VK11.vkCmdBindVertexBuffers(cmd, 0, stack.longs(vertexBuffer.buffer.getId()), stack.longs(vertexBuffer.offset));
-            }
+            bindVertexBuffers(renderPass, cmd, stack);
             if (indexed && renderPass.indexBuffer != null) {
                 VkGpuBuffer indexBuffer = (VkGpuBuffer) renderPass.indexBuffer;
                 int vkIndexType = renderPass.indexType == IndexType.INT ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
@@ -1067,7 +1075,7 @@ public class VkCommandEncoder implements CommandEncoderBackend {
             }
             VkGpuBuffer indirect = (VkGpuBuffer) commands.buffer();
             long buffer = indirect.buffer.getId();
-            long offset = commands.offset();
+            long offset = indirect.offset + commands.offset();
             // 设备缺 multiDrawIndirect，drawCount>1 一律拆成单次
             if (indexed) {
                 int stride = org.lwjgl.vulkan.VkDrawIndexedIndirectCommand.SIZEOF;

@@ -11,6 +11,15 @@ cd "$P"
 
 MODE="${1:-all}"
 JAVA_RELEASE="${JAVA_RELEASE:-25}"
+# NDK 自动探测：ANDROID_NDK > ANDROID_NDK_HOME > ANDROID_NDK_ROOT > 常见安装路径
+if [ -z "${ANDROID_NDK:-}" ]; then
+    for candidate in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" /opt/android-ndk-r27d /opt/android-ndk /usr/lib/android-sdk/ndk/*; do
+        if [ -n "$candidate" ] && [ -d "$candidate" ]; then
+            ANDROID_NDK="$candidate"
+            break
+        fi
+    done
+fi
 NDK="${ANDROID_NDK:-/opt/android-ndk-r27d}"
 LIB_DIR="${MC_LIBS:-/tmp/fc1/libraries}"
 MC_JAR="${MC_JAR:-/tmp/fc1/versions/26.2/26.2.jar}"

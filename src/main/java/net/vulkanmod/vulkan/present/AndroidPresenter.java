@@ -27,6 +27,10 @@ public final class AndroidPresenter {
     private AndroidPresenter() {}
 
     public static void blitPresent(SwapChain swapChain, int imageIndex) {
+        blitPresent(swapChain, imageIndex, false);
+    }
+
+    public static void blitPresent(SwapChain swapChain, int imageIndex, boolean flipY) {
         if (swapChain.getId() != 0L) {
             return;
         }
@@ -85,9 +89,8 @@ public final class AndroidPresenter {
             region.dstSubresource().mipLevel(0);
             region.dstSubresource().baseArrayLayer(0);
             region.dstSubresource().layerCount(1);
-            // 渲染器按 MC 的 Y 向上约定绘制，窗口缓冲是 Y 向下，呈现时翻转一次
-            region.dstOffsets(0).set(0, source.height, 0);
-            region.dstOffsets(1).set(source.width, 0, 1);
+            region.dstOffsets(0).set(0, flipY ? source.height : 0, 0);
+            region.dstOffsets(1).set(source.width, flipY ? 0 : source.height, 1);
 
             org.lwjgl.vulkan.VK10.vkCmdBlitImage(command, source.getId(),
                     org.lwjgl.vulkan.VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -118,9 +121,14 @@ public final class AndroidPresenter {
 
     /** CPU 回读上屏：WSI 与 GPU blit 都不可用时的兜底。返回是否成功。 */
     public static boolean cpuPresent(SwapChain swapChain, int imageIndex) {
+        return cpuPresent(swapChain, imageIndex, false);
+    }
+
+    public static boolean cpuPresent(SwapChain swapChain, int imageIndex, boolean flipY) {
         try {
             VulkanImage image = swapChain.getImages().get(imageIndex);
-            long required = (long) image.width * image.height * 4;
+            long stride = (long) image.width * 4;
+            long required = stride * (image.height + (flipY ? 1L : 0L));
             if (cpuPointer == 0L || cpuCapacity < required) {
                 long replacement = MemoryUtil.nmemAllocChecked(required);
                 if (cpuPointer != 0L) MemoryUtil.nmemFree(cpuPointer);
@@ -128,6 +136,17 @@ public final class AndroidPresenter {
                 cpuCapacity = required;
             }
             ImageUtil.downloadTexture(image, cpuPointer);
+            if (flipY) {
+                // Use the extra row in the persistent readback buffer as swap space.
+                long scratch = cpuPointer + stride * image.height;
+                for (int y = 0; y < image.height / 2; y++) {
+                    long top = cpuPointer + stride * y;
+                    long bottom = cpuPointer + stride * (image.height - 1 - y);
+                    MemoryUtil.memCopy(top, scratch, stride);
+                    MemoryUtil.memCopy(bottom, top, stride);
+                    MemoryUtil.memCopy(scratch, bottom, stride);
+                }
+            }
             return VkNativeBridge.blitToWindow(cpuPointer, image.width, image.height) == 0;
         } catch (Throwable t) {
             Initializer.LOGGER.warn("[vkcpu] present failed: {}", t.toString());

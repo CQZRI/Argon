@@ -53,8 +53,7 @@ public abstract class ImageUtil {
                               image.height, 0, 0, 0, 0, 0);
             image.transitionImageLayout(stack, commandBuffer.getHandle(), prevLayout);
 
-            long fence = DeviceManager.getGraphicsQueue().submitCommands(commandBuffer);
-            vkWaitForFences(DeviceManager.vkDevice, fence, true, VUtil.UINT64_MAX);
+            DeviceManager.getGraphicsQueue().submitAndWait(commandBuffer);
 
             MemoryManager.MapAndCopy(pStagingAllocation.get(0),
                                      (data) -> VUtil.memcpy(data.getByteBuffer(0, (int) imageSize), ptr));

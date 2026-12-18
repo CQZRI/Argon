@@ -26,7 +26,8 @@ public abstract class PostPassM {
         Renderer.getInstance().endRenderPass();
 
         for (var input : this.inputs) {
-            VkGpuTexture gpuTexture = (VkGpuTexture) input.texture(map).texture();
+            // The VkLibrary encoder transitions its own attachments at the first draw.
+            if (!(input.texture(map).texture() instanceof VkGpuTexture gpuTexture)) continue;
 
             if (gpuTexture.needsClear()) {
                 gpuTexture.getFbo(null).bind();

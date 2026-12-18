@@ -481,10 +481,11 @@ public final class VkLibraryVulkanContext implements AutoCloseable {
             }
             VkAttachmentReference depthReference = null;
             if (depthFormat != VK_FORMAT_UNDEFINED) {
+                boolean stencil = VkLibraryVk.hasStencil(depthFormat);
                 attachments.get(attachmentIndex).format(depthFormat).samples(VK_SAMPLE_COUNT_1_BIT)
                         .loadOp(depthLoadOp).storeOp(VK_ATTACHMENT_STORE_OP_STORE)
-                        .stencilLoadOp(VK_ATTACHMENT_LOAD_OP_DONT_CARE)
-                        .stencilStoreOp(VK_ATTACHMENT_STORE_OP_DONT_CARE)
+                        .stencilLoadOp(stencil ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+                        .stencilStoreOp(stencil ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE)
                         .initialLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                         .finalLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 depthReference = VkAttachmentReference.calloc(stack).attachment(attachmentIndex)

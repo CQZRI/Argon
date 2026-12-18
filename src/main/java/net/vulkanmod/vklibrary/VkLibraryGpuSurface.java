@@ -123,7 +123,7 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
             }
 
             int presentMode = supportedPresentModes.contains(configuration.presentMode())
-                    ? toVk(configuration.presentMode()) : VK_PRESENT_MODE_FIFO_KHR;
+                    ? com.mojang.blaze3d.vulkan.VulkanConst.toVk(configuration.presentMode()) : VK_PRESENT_MODE_FIFO_KHR;
             if (swapchain != NULL && !suboptimal && !outOfDate && width == requestedWidth
                     && height == requestedHeight && configuredPresentMode == presentMode) return;
             destroySwapchain();
@@ -206,21 +206,13 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
         throw new IllegalStateException("Surface supports no composite alpha mode");
     }
 
-    private static int toVk(GpuSurface.PresentMode mode) {
-        return switch (mode) {
-            case IMMEDIATE -> VK_PRESENT_MODE_IMMEDIATE_KHR;
-            case MAILBOX -> VK_PRESENT_MODE_MAILBOX_KHR;
-            case FIFO -> VK_PRESENT_MODE_FIFO_KHR;
-            case FIFO_RELAXED -> VK_PRESENT_MODE_FIFO_RELAXED_KHR;
-        };
-    }
-
     @Override public boolean isSuboptimal() { return suboptimal; }
 
     @Override
     public void acquireNextTexture() throws SurfaceException {
         if (shared) {
             ensureOpen();
+            VkLibraryRenderPass.nextDiagFrame();
             Renderer.getInstance().beginSharedFrame();
             return;
         }
@@ -300,11 +292,21 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
             Renderer renderer = Renderer.getInstance();
             GpuTextureView view = sharedPendingView;
             sharedPendingView = null;
-            if (view != null && Renderer.isRecording()) {
-                blitToSwapchain(renderer, view);
+            // The official MainTarget gets a flipped copy. External views that alias
+            // the swapchain instead defer that conversion to the final window blit.
+            boolean flipWindowY = false;
+            if (view != null) {
+                SwapChain chain = renderer.getSwapChain();
+                VkLibraryGpuTexture source = (VkLibraryGpuTexture) view.texture();
+                if (source.handle() == chain.getColorAttachment().getId()) {
+                    flipWindowY = true;
+                } else if (Renderer.isRecording()) {
+                    blitToSwapchain(renderer, view);
+                }
             }
             renderer.endFrame();
-            renderer.presentFrame();
+            renderer.presentFrame(flipWindowY);
+            VkLibraryFrameStats.framePresented();
             return;
         }
         ensureConfigured();
@@ -320,6 +322,7 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
             if (result == VK_ERROR_OUT_OF_DATE_KHR) { suboptimal = outOfDate = true; return; }
             if (result == VK_SUBOPTIMAL_KHR) suboptimal = true;
             else check(result, "vkQueuePresentKHR");
+            VkLibraryFrameStats.framePresented();
         }
     }
 
@@ -368,8 +371,6 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
         SwapChain swapChain = renderer.getSwapChain();
         VulkanImage destination = swapChain.getColorAttachment();
         VkLibraryGpuTexture source = (VkLibraryGpuTexture) view.texture();
-        // MainTargetMixin wraps this very image. An overlapping self-blit is invalid.
-        if (source.handle() == destination.getId()) return;
 
         int mip = view.baseMipLevel();
         int width = Math.min(destination.width, view.getWidth(0));

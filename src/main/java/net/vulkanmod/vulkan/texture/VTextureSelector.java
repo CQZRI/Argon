@@ -21,6 +21,7 @@ public abstract class VTextureSelector {
     private static final VulkanImage whiteTexture = VulkanImage.createWhiteTexture();
 
     private static int activeTexture = 0;
+    private static final java.util.Set<String> VKMOD$TEXSEL_SEEN = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     public static void bindTexture(VulkanImage texture) {
         boundTextures[0] = texture;
@@ -103,7 +104,14 @@ public abstract class VTextureSelector {
             if (textureView == null)
                 continue;
 
-            VkGpuTexture gpuTexture = (VkGpuTexture) textureView.texture();
+            var vkmod$tex = textureView.texture();
+            if (VKMOD$TEXSEL_SEEN.add(state.imageIdx + ":" + vkmod$tex.getClass().getSimpleName())) {
+                Initializer.LOGGER.info("[vktexsel] idx={} texClass={} label={}",
+                        state.imageIdx, vkmod$tex.getClass().getSimpleName(), vkmod$tex.getLabel());
+            }
+            if (!(vkmod$tex instanceof VkGpuTexture gpuTexture)) {
+                continue;
+            }
 
             final int shaderTexture = gpuTexture.glId();
             VkGlTexture texture = VkGlTexture.getTexture(shaderTexture);

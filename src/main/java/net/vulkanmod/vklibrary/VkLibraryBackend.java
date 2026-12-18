@@ -9,7 +9,7 @@ import com.mojang.blaze3d.systems.GpuDevice;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.render.engine.VkGpuDevice;
 import net.vulkanmod.vulkan.Renderer;
-import net.vulkanmod.vulkan.Vulkan;
+import net.vulkanmod.vulkan.VRenderSystem;
 import org.lwjgl.glfw.GLFW;
 
 /**
@@ -37,7 +37,8 @@ public class VkLibraryBackend implements GpuBackend {
     public GpuDevice createDevice(long handle, ShaderSource shaderSource, GpuDebugOptions debugOptions,
                                   Runnable criticalShaderLoader) throws BackendCreationException {
         try {
-            Vulkan.initVulkan(handle);
+            VRenderSystem.setWindow(handle);
+            VRenderSystem.initRenderer();
 
             if (net.vulkanmod.vulkan.VkOptions.probes()) {
                 net.vulkanmod.vulkan.DebugProbes.runNativeProbes();

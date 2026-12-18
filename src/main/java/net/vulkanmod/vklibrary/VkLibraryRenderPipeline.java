@@ -11,6 +11,9 @@ import com.mojang.blaze3d.vulkan.VulkanBindGroupLayout;
 import com.mojang.blaze3d.vulkan.glsl.IntermediaryShaderModule;
 import com.mojang.blaze3d.vulkan.glsl.ShaderCompileException;
 import net.minecraft.client.renderer.ShaderDefines;
+import net.neoforged.neoforge.client.stencil.StencilOperation;
+import net.neoforged.neoforge.client.stencil.StencilPerFaceTest;
+import net.neoforged.neoforge.client.stencil.StencilTest;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.*;
@@ -351,6 +354,8 @@ final class VkLibraryRenderPipeline implements CompiledRenderPipeline, AutoClose
                         .depthBiasSlopeFactor(depthState.depthBiasScaleFactor());
             }
 
+            if (VkLibraryVk.hasStencil(depthVkFormat)) configureStencil(depth);
+
             ColorTargetState[] targets = info.getColorTargetStates();
             VkPipelineColorBlendAttachmentState.Buffer blendAttachments = VkPipelineColorBlendAttachmentState.calloc(targets.length, stack);
             for (int i = 0; i < targets.length; i++) {
@@ -381,7 +386,8 @@ final class VkLibraryRenderPipeline implements CompiledRenderPipeline, AutoClose
             if (device.context().dynamicRendering()) {
                 VkPipelineRenderingCreateInfoKHR rendering = VkPipelineRenderingCreateInfoKHR.calloc(stack)
                         .sType$Default().pColorAttachmentFormats(colorFormats)
-                        .depthAttachmentFormat(depthVkFormat);
+                        .depthAttachmentFormat(depthVkFormat)
+                        .stencilAttachmentFormat(VkLibraryVk.hasStencil(depthVkFormat) ? depthVkFormat : VK_FORMAT_UNDEFINED);
                 create.pNext(rendering);
             } else {
                 create.renderPass(renderPass).subpass(0);
@@ -390,6 +396,50 @@ final class VkLibraryRenderPipeline implements CompiledRenderPipeline, AutoClose
             check(vkCreateGraphicsPipelines(device.context().device(), 0, create, null, out), "vkCreateGraphicsPipelines");
             return out.get(0);
         }
+    }
+
+    // NeoForge patches this accessor into RenderPipeline. Vanilla 26.2 has no stencil test.
+    private static final Method STENCIL_TEST = stencilAccessor();
+
+    private static Method stencilAccessor() {
+        try {
+            return RenderPipeline.class.getMethod("getStencilTest");
+        } catch (NoSuchMethodException vanilla) {
+            return null;
+        }
+    }
+
+    private void configureStencil(VkPipelineDepthStencilStateCreateInfo depth) {
+        if (STENCIL_TEST == null) return;
+        try {
+            Optional<?> state = (Optional<?>) STENCIL_TEST.invoke(info);
+            if (state.orElse(null) instanceof StencilTest test) {
+                depth.stencilTestEnable(true);
+                configureFace(depth.front(), test.front(), test);
+                configureFace(depth.back(), test.back(), test);
+            }
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException("Could not read the NeoForge stencil test", error);
+        }
+    }
+
+    private static void configureFace(VkStencilOpState face, StencilPerFaceTest ops, StencilTest test) {
+        face.failOp(stencilOp(ops.fail())).passOp(stencilOp(ops.pass())).depthFailOp(stencilOp(ops.depthFail()))
+                .compareOp(VkLibraryVk.compareOp(ops.compare())).compareMask(test.readMask())
+                .writeMask(test.writeMask()).reference(test.referenceValue());
+    }
+
+    private static int stencilOp(StencilOperation operation) {
+        return switch (operation) {
+            case KEEP -> VK_STENCIL_OP_KEEP;
+            case ZERO -> VK_STENCIL_OP_ZERO;
+            case REPLACE -> VK_STENCIL_OP_REPLACE;
+            case INCR -> VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+            case DECR -> VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+            case INVERT -> VK_STENCIL_OP_INVERT;
+            case INCR_WRAP -> VK_STENCIL_OP_INCREMENT_AND_WRAP;
+            case DECR_WRAP -> VK_STENCIL_OP_DECREMENT_AND_WRAP;
+        };
     }
 
     private static void applyBlend(VkPipelineColorBlendAttachmentState attachment, BlendFunction blend) {

@@ -10,7 +10,7 @@ import java.util.Arrays;
  * the only cost on the presentation path is one field read.
  */
 public final class VkLibraryFrameStats {
-    private static final boolean ENABLED = Boolean.getBoolean("vklibrary.frameStats");
+    private static volatile boolean enabled = Boolean.getBoolean("vklibrary.frameStats");
     private static final System.Logger LOGGER = System.getLogger(VkLibraryFrameStats.class.getName());
     private static final int WINDOW = 600;
     private static final long REPORT_INTERVAL_NANOS = 5_000_000_000L;
@@ -34,39 +34,51 @@ public final class VkLibraryFrameStats {
 
     /** Counts one descriptor set allocated because no cached set matched. */
     public static void descriptorSetAllocated() {
-        if (!ENABLED) return;
+        if (!enabled) return;
         descriptorSets++;
     }
 
     /** Counts one descriptor set reused from the cache. */
     public static void descriptorSetReused() {
-        if (!ENABLED) return;
+        if (!enabled) return;
         descriptorHits++;
     }
 
     /** Counts one cache-wide invalidation caused by a resource being destroyed. */
     public static void descriptorCacheInvalidated() {
-        if (!ENABLED) return;
+        if (!enabled) return;
         descriptorInvalidations++;
     }
 
     /** Counts one image layout barrier recorded into the command stream. */
     public static void barrierRecorded() {
-        if (!ENABLED) return;
+        if (!enabled) return;
         barriers++;
     }
 
     /** Counts one queue submission. */
     public static void workSubmitted() {
-        if (!ENABLED) return;
+        if (!enabled) return;
         submits++;
     }
 
     private VkLibraryFrameStats() {}
 
+    public static boolean isEnabled() { return enabled; }
+
+    public static synchronized void setEnabled(boolean value) {
+        if (value == enabled) return;
+        count = 0;
+        previousFrameNanos = lastReportNanos = totalFrames = framesAtReport = 0;
+        descriptorSets = descriptorSetsAtReport = descriptorHits = descriptorHitsAtReport = 0;
+        descriptorInvalidations = descriptorInvalidationsAtReport = 0;
+        barriers = barriersAtReport = submits = submitsAtReport = 0;
+        enabled = value;
+    }
+
     /** Records one rendered frame. */
     public static void framePresented() {
-        if (!ENABLED) return;
+        if (!enabled) return;
         record();
     }
 

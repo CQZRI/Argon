@@ -23,14 +23,15 @@ import net.vulkanmod.interfaces.shader.ExtendedRenderPipeline;
 import org.jetbrains.annotations.Nullable;
 
 public class VkRenderPass implements RenderPassBackend {
-    protected static final int MAX_VERTEX_BUFFERS = 1;
+    protected static final int MAX_VERTEX_BUFFERS = RenderPass.MAX_VERTEX_BUFFERS;
     public static final boolean VALIDATION = SharedConstants.IS_RUNNING_IN_IDE;
     private final VkCommandEncoder encoder;
     private final boolean hasDepthTexture;
     private boolean closed;
     @Nullable
     protected RenderPipeline pipeline;
-    protected final GpuBuffer[] vertexBuffers = new GpuBuffer[4];
+    protected final GpuBuffer[] vertexBuffers = new GpuBuffer[MAX_VERTEX_BUFFERS];
+    final long[] vertexOffsets = new long[MAX_VERTEX_BUFFERS];
     @Nullable
     protected GpuBuffer indexBuffer;
     protected IndexType indexType = IndexType.INT;
@@ -166,8 +167,9 @@ public class VkRenderPass implements RenderPassBackend {
 
     @Override
     public void setVertexBuffer(int i, GpuBufferSlice gpuBufferSlice) {
-        if (i >= 0 && i < 1) {
-            this.vertexBuffers[i] = gpuBufferSlice.buffer();
+        if (i >= 0 && i < MAX_VERTEX_BUFFERS) {
+            this.vertexBuffers[i] = gpuBufferSlice == null ? null : gpuBufferSlice.buffer();
+            this.vertexOffsets[i] = gpuBufferSlice == null ? 0L : gpuBufferSlice.offset();
         } else {
             throw new IllegalArgumentException("Vertex buffer slot is out of range: " + i);
         }
@@ -193,10 +195,12 @@ public class VkRenderPass implements RenderPassBackend {
         if (this.closed) {
             throw new IllegalStateException("Can't use a closed render pass");
         }
+        if (drawCount > drawParameters.remaining() / 3) throw new IllegalArgumentException("Incomplete indexed draws");
         for (int i = 0; i < drawCount; i++) {
-            int indexCount = drawParameters.get(i * 3);
-            int vertexOffset = drawParameters.get(i * 3 + 1);
-            int firstIndex = drawParameters.get(i * 3 + 2);
+            int record = drawParameters.position() + i * 3;
+            int firstIndex = drawParameters.get(record);
+            int indexCount = drawParameters.get(record + 1);
+            int vertexOffset = drawParameters.get(record + 2);
             this.encoder.executeDraw(this, vertexOffset, firstIndex, indexCount, this.indexType, instanceCount, firstInstance);
         }
     }
@@ -208,9 +212,10 @@ public class VkRenderPass implements RenderPassBackend {
             throw new IllegalStateException("Can't use a closed render pass");
         }
         for (int i = 0; i < drawCount; i++) {
-            int firstIndex = (int) (firstIndexByteOffsets.get(i) >> 2);
-            int indexCount = indexCounts.get(i);
-            int vertexOffset = vertexOffsets.get(i);
+            long byteOffset = firstIndexByteOffsets.get(firstIndexByteOffsets.position() + i);
+            int firstIndex = Math.toIntExact(byteOffset / indexType.bytes);
+            int indexCount = indexCounts.get(indexCounts.position() + i);
+            int vertexOffset = vertexOffsets.get(vertexOffsets.position() + i);
             this.encoder.executeDraw(this, vertexOffset, firstIndex, indexCount, this.indexType, 1, 0);
         }
     }
@@ -254,9 +259,11 @@ public class VkRenderPass implements RenderPassBackend {
         if (this.closed) {
             throw new IllegalStateException("Can't use a closed render pass");
         }
+        if (drawCount > drawParameters.remaining() / 2) throw new IllegalArgumentException("Incomplete draws");
         for (int i = 0; i < drawCount; i++) {
-            int firstVertex = drawParameters.get(i * 2);
-            int vertexCount = drawParameters.get(i * 2 + 1);
+            int record = drawParameters.position() + i * 2;
+            int firstVertex = drawParameters.get(record);
+            int vertexCount = drawParameters.get(record + 1);
             this.encoder.executeDraw(this, firstVertex, 0, vertexCount, null, instanceCount, firstInstance);
         }
     }
@@ -267,7 +274,7 @@ public class VkRenderPass implements RenderPassBackend {
             throw new IllegalStateException("Can't use a closed render pass");
         }
         for (int i = 0; i < drawCount; i++) {
-            this.encoder.executeDraw(this, firstVertices.get(i), 0, vertexCounts.get(i), null, 1, 0);
+            this.encoder.executeDraw(this, firstVertices.get(firstVertices.position() + i), 0, vertexCounts.get(vertexCounts.position() + i), null, 1, 0);
         }
     }
 
@@ -285,8 +292,10 @@ public class VkRenderPass implements RenderPassBackend {
     public void writeTimestamp(GpuQueryPool gpuQueryPool, int i) {
     }
 
-    @Override
+    // Added to RenderPassBackend by NeoForge 26.2.
     public void setViewport(int x, int y, int width, int height) {
+        if (closed) throw new IllegalStateException("Can't use a closed render pass");
+        net.vulkanmod.vulkan.Renderer.setViewport(x, y, width, height);
     }
 
     public void close() {

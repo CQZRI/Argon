@@ -34,10 +34,18 @@ final class VkLibraryGpuTextureView extends GpuTextureView {
                     .baseMipLevel(baseMipLevel).levelCount(mipLevels).baseArrayLayer(0).layerCount(layers);
             LongBuffer out = stack.mallocLong(1);
             int result = vkCreateImageView(context.device(), info, null, out);
+            if (cube) {
+                System.getLogger(VkLibraryGpuTextureView.class.getName()).log(System.Logger.Level.INFO,
+                        "[vktex] CUBE layers=" + layers + " mips=" + mipLevels + " fmt=" + texture.getFormat());
+            }
             if (result != VK_SUCCESS) throw new IllegalStateException("vkCreateImageView failed with VkResult " + result);
             view = out.get(0);
         }
         texture.retainView();
+    }
+
+    String viewTypeName() {
+        return (texture.usage() & VkLibraryGpuTexture.USAGE_CUBEMAP_COMPATIBLE) != 0 ? "CUBE" : "2D";
     }
 
     long handle() { return view; }

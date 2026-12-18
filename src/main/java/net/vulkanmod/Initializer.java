@@ -52,8 +52,6 @@ public class Initializer {
             setupNative("vma", "liblwjgl_vma.so");
             loadVkNative();
             installVulkanFunctionProvider();
-        } else {
-            installVulkanFunctionProvider();
         }
     }
 
@@ -126,6 +124,8 @@ public class Initializer {
         var configPath = FMLPaths.CONFIGDIR.get().resolve("vulkanmod_settings.json");
 
         CONFIG = loadConfig(configPath);
+        net.vulkanmod.vklibrary.VkLibraryFrameStats.setEnabled(
+                CONFIG.frameStats || Boolean.getBoolean("vklibrary.frameStats"));
         Platform.init();
 
         try {

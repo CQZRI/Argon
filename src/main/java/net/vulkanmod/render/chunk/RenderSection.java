@@ -239,7 +239,7 @@ public class RenderSection {
         int secZ = zOffset >> 4;
         int secY = yOffset >> 4;
 
-        if (!ChunkStatusMap.INSTANCE.chunkRenderReady(secX, secZ))
+        if (!ChunkStatusMap.instance().chunkRenderReady(secX, secZ))
             return null;
 
         RenderRegion renderRegion = renderRegionCache.createRegion(level, secX, secY, secZ);

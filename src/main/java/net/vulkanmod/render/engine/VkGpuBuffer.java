@@ -25,25 +25,8 @@ public class VkGpuBuffer extends GpuBuffer {
         super(usage, size);
         this.label = supplier;
 
-        int vkUsage = 0;
-        if ((usage & GpuBuffer.USAGE_COPY_SRC) != 0) {
-            vkUsage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-        }
-        if ((usage & GpuBuffer.USAGE_COPY_DST) != 0) {
-            vkUsage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        }
-        if ((usage & GpuBuffer.USAGE_VERTEX) != 0) {
-            vkUsage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-        }
-        if ((usage & GpuBuffer.USAGE_INDEX) != 0) {
-            vkUsage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-        }
-        if ((usage & GpuBuffer.USAGE_UNIFORM) != 0) {
-            vkUsage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-        }
-        if ((usage & GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER) != 0) {
-            vkUsage |= VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
-        }
+        int vkUsage = com.mojang.blaze3d.vulkan.VulkanConst.bufferUsageToVk(usage);
+        if (vkUsage == 0) vkUsage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 
         boolean mappable = (usage & GpuBuffer.USAGE_MAP_READ) != 0 |
                            (usage & GpuBuffer.USAGE_MAP_WRITE) != 0 |

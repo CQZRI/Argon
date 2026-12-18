@@ -58,5 +58,31 @@
 
   "vulkanmod.options.textureAnimations": "Texture Animations",
 
-  "vulkanmod.options.searchFieldPlaceholder": "Search Graphics Settings"
+  "vulkanmod.options.searchFieldPlaceholder": "Search Graphics Settings",
+
+  "vklibrary.settings.open": "VkLibrary settings…",
+  "vklibrary.settings.render": "Rendering",
+  "vklibrary.settings.queue": "Queued frames",
+  "vklibrary.settings.queue.tip": "Lower values reduce input latency. Higher values allow more frames in flight and use more memory. Changes take effect at the next frame boundary.",
+  "vklibrary.settings.animations": "Texture animation",
+  "vklibrary.settings.animations.tip": "Animate textures such as water and lava. Disable to reduce texture updates.",
+  "vklibrary.settings.entities": "Entity culling",
+  "vklibrary.settings.entities.tip": "Skip entities in hidden chunk sections. Turn off if visible entities disappear.",
+  "vklibrary.settings.faces": "Backface culling",
+  "vklibrary.settings.faces.tip": "Skip terrain faces that point away from the camera. Some changes appear when chunks rebuild.",
+  "vklibrary.settings.diagnostics": "Diagnostics",
+  "vklibrary.settings.path": "%s  /  %s",
+  "vklibrary.settings.dynamic": "Dynamic rendering",
+  "vklibrary.settings.legacy": "Legacy render passes",
+  "vklibrary.settings.push": "Push descriptors",
+  "vklibrary.settings.sets": "Descriptor sets",
+  "vklibrary.settings.stats": "Frame log",
+  "vklibrary.settings.stats.tip": "Log median and 99th percentile frame times, descriptor cache hits and submission counts every five seconds.",
+  "vklibrary.settings.copy": "Copy GPU info",
+  "vklibrary.settings.copy.tip": "Copy the VkLibrary version, GPU, driver and active rendering features to the clipboard.",
+  "vklibrary.settings.copied": "Copied",
+  "vklibrary.settings.reset": "Defaults",
+  "vklibrary.settings.apply": "Apply",
+  "vklibrary.settings.retry": "Retry save",
+  "vklibrary.settings.error": "Could not write vulkanmod_settings.json. Check the config folder and retry."
 }
