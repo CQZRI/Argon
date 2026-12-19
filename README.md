@@ -1,6 +1,6 @@
-# VkLibrary
+# 氩（Argon）
 
-**为不支持官方 Vulkan 能力要求的设备，提供高性能的 Minecraft Vulkan 渲染路径。**
+**现有的性能优化已触及瓶颈，于是我们的模组决定开发硬件的全部潜能——在与其他模组良好兼容的同时，达到极致的帧率。**
 
 VkLibrary 不是 VulkanMod 的分叉，也不是它的续作或替代品。它针对的是一类被官方 Vulkan 后端**直接排除**的设备：显卡和驱动能跑 Vulkan，但缺少官方后端要求的 push descriptors、dynamic rendering 等能力——例如大量 Android 中端 GPU（Mali、Adreno、PowerVR）与 PC 老显卡。
 
