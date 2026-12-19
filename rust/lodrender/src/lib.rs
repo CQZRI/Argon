@@ -88,9 +88,19 @@ pub unsafe extern "C" fn lr_init(cfg: *mut InitCfg) -> *mut Pipeline {
         }
     };
 
+    // 3b) 导出「消费完成」timeline 的 fd：Java 在 blit 提交里 signal，Rust 写纹理前轮询它。
+    let consumed_fd = match sync::export_consumed_semaphore(&renderer) {
+        Ok(fd) => fd,
+        Err(e) => {
+            set_error(&e);
+            return std::ptr::null_mut();
+        }
+    };
+
     // 回填 Java 侧所需句柄
     cfg.ring_ptr = ring.data_ptr() as u64;
     cfg.semaphore_fd = sem_fd;
+    cfg.consumed_semaphore_fd = consumed_fd;
 
     Box::into_raw(Box::new(Pipeline {
         ring,
@@ -226,6 +236,7 @@ pub extern "C" fn lr_last_error() -> *const c_char {
 ///   offset 16: semaphore_fd (i32)       回填：导出的 timeline semaphore fd
 ///   offset 20: offscreen (bool, 1 字节)
 ///   offset 24: max_sections (u32)
+///   offset 28: consumed_semaphore_fd (i32) 回填：Java 消费完成 timeline 的 fd
 ///   size 32（8 字节对齐）
 #[repr(C)]
 pub struct InitCfg {
@@ -234,6 +245,8 @@ pub struct InitCfg {
     pub semaphore_fd: i32,
     pub offscreen: bool,
     pub max_sections: u32,
+    /// 回填：Java 在 blit 提交里 signal 的「消费完成」timeline semaphore fd。
+    pub consumed_semaphore_fd: i32,
 }
 
 // 防止 Java 侧布局对不上：这些是 C 结构体在目标上的真实偏移。
@@ -243,6 +256,7 @@ const _: () = {
     assert!(std::mem::offset_of!(InitCfg, semaphore_fd) == 16);
     assert!(std::mem::offset_of!(InitCfg, offscreen) == 20);
     assert!(std::mem::offset_of!(InitCfg, max_sections) == 24);
+    assert!(std::mem::offset_of!(InitCfg, consumed_semaphore_fd) == 28);
     assert!(std::mem::size_of::<InitCfg>() == 32);
 };
 

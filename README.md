@@ -93,8 +93,8 @@ Sodium 不再是外部前置模组，而是**摊平进本 jar**：
 | `RustFrame` | FFM（`java.lang.foreign.Linker.downcallHandle`）绑定 `liblodrender.so` 的 C ABI；`InitCfg` 用 `MemoryLayout.structLayout` 按 Rust 偏移（0/8/16/20/24，size 32）分配；加载资源 `/lod/native/linux-arm64/liblodrender.so`（或 `-Dlod.render.lib`） |
 | `ZeroCopyUploadRing` | `MemorySegment.ofAddress(ring_ptr)` 直写 Rust 分配的共享内存环：`claim/slice/publish`，消费游标来自 `lr_flush` 返回值 |
 | `WorldSectionDirty` | 16³ section 脏区跟踪：`diff(prev, next)` 只标变化的 section，索引 `(sy*per+sz)*per+sx` |
-| `RustFramePipeline` | 帧管线：捕获（`lod.capture.frames` 帧一次）→ 脏区 diff → 写 section 记录进 ring → `lr_submit` → `RenderSync.waitFor(frameId)` → `RustCompositor.blit()`；负责共享图像的建立/重建 |
-| `RenderSync` | 把 Rust 导出的 timeline semaphore fd 导入 VkLibrary 设备（`vkCreateSemaphore(TIMELINE)` + `vkImportSemaphoreFdKHR(OPAQUE_FD)`），`waitFor(value)` 用 `vkWaitSemaphoresKHR` |
+| `RustFramePipeline` | 帧管线：捕获（`lod.capture.frames` 帧一次）→ 发调色板 kind=2 / 图集 kind=3（尺寸/首次变化时）→ 脏区 diff → 写 section 记录 kind=1（`id \| light<<16`）进 ring → `lr_submit` → `RenderSync.waitForGpu(frameId)` → `RenderSync.armConsumedSignal(frameId)` → `RustCompositor.blit()`；负责共享图像的建立/重建 |
+| `RenderSync` | 双向 timeline semaphore：导入 Rust 导出的「渲染完成」与「消费完成」两个 fd（`vkCreateSemaphore(TIMELINE)` + `vkImportSemaphoreFdKHR(OPAQUE_FD)`）；`waitForGpu(value)` 把等待挂到 VkLibrary 下一次提交（带 120 帧无进展看门狗，防 GPU 队列死等）；`armConsumedSignal(value)` 在 blit 提交里 signal 消费完成；`waitFor(value)` 为 CPU 兜底 |
 | `RustCompositor` | 采样共享纹理并画到 MC 主画面：`RenderPass` → `DrawContext.create()` → `drawContext.setContext(pass, pipeline)`（VkLibrary pass）→ `bindTexture("Sampler0", sharedView)` → `drawIndexed` → `endDraw()` |
 | `WorldFrame` / `BlockAtlas` | 世界快照：32³ 体素 + light（sky<<4\|block）+ 调色板（20 字节/项）；方块图集 1024² RGBA |
 | `RustLogic` / `RustMesher` / `HeightmapMesher` / `BlockModels` | lodprobe 原生辅助（liblodlogic.so / liblodmesh.so） |
@@ -112,7 +112,7 @@ Mixins（`vklibrary-lod.mixins.json`）：
 
 | 符号 | 说明 |
 |---|---|
-| `lr_init(cfg: *mut InitCfg) -> *mut Pipeline` | 分配上传环、起 wgpu 渲染线程、导出 timeline semaphore fd；回填 `cfg.ring_ptr`、`cfg.semaphore_fd` |
+| `lr_init(cfg: *mut InitCfg) -> *mut Pipeline` | 分配上传环、起 wgpu 渲染线程、导出两个 timeline semaphore fd；回填 `cfg.ring_ptr`、`cfg.semaphore_fd`（渲染完成）、`cfg.consumed_semaphore_fd`（消费完成） |
 | `lr_flush(p, offset, len) -> u64` | 通知上传线程消费 ring 的 `[offset, offset+len)`，返回已消费游标 |
 | `lr_submit(p, w, h, x, y, z, yaw, pitch, frame_id)` | 异步提交一帧（只保存最新参数，丢帧不排队） |
 | `lr_timeline_value(p) -> u64` | 当前已完成的帧号 |
@@ -121,20 +121,20 @@ Mixins（`vklibrary-lod.mixins.json`）：
 | `lr_free(p)` | 释放管线（关线程、销毁 semaphore/device/ring） |
 | `lr_backend_info()` / `lr_last_error()` | 诊断 |
 
-`InitCfg`（`#[repr(C)]`，编译期 `offset_of!`/`size_of` 断言）：`ring_bytes u64 @0`、`ring_ptr u64 @8`（输出）、`semaphore_fd i32 @16`（输出）、`offscreen bool @20`、`max_sections u32 @24`，总长 32。
+`InitCfg`（`#[repr(C)]`，编译期 `offset_of!`/`size_of` 断言）：`ring_bytes u64 @0`、`ring_ptr u64 @8`（输出）、`semaphore_fd i32 @16`（输出）、`offscreen bool @20`、`max_sections u32 @24`、`consumed_semaphore_fd i32 @28`（输出），总长 32。
 
 模块：
-- `upload.rs` — `UploadRing`：`Box<[u8]>` 稳定堆内存交给 Java 直写；`publish` / `consumed_cursor` / `take_segments` / `advance_consumed` / `close`
-- `sync.rs` — `Timeline`：在 wgpu 的 Vulkan 设备上建可导出的 timeline semaphore（`VkExportSemaphoreCreateInfo(OPAQUE_FD)`），`export_fd` 给 Java，`arm_signal(queue, value)` 挂在下一 wgpu submit 上 signal
-- `renderer.rs` — 无窗口 wgpu Vulkan 设备（`Instance::new(backends = VULKAN)`，无 surface）；渲染线程与上传线程；`submit(params)` 只保留最新帧；`set_shared_image` 用 `wgpu-hal::vulkan::Device::texture_from_dmabuf_fd` + `wgpu::Device::create_texture_from_hal::<Vulkan>` 包装导入纹理
+- `upload.rs` — `UploadRing`（`Box<[u8]>` 稳定堆内存交给 Java 直写）+ `parse_record`（kind 1 体素 section / kind 2 调色板 / kind 3 图集）+ `WorldState`（32³ 体素网格 + 调色板 + dirty；`apply_section` 把 section 载荷散列进全局 `(y*32+z)*32+x`）；4 个单测
+- `sync.rs` — `Timeline`：两个可导出 timeline semaphore（`VkExportSemaphoreCreateInfo(OPAQUE_FD)`）——`semaphore`（渲染完成，`export_fd` / `arm_signal`）与 `consumed`（消费完成，`export_consumed_fd` / `consumed_counter`）；Java 导入后双向同步
+- `renderer.rs` — 无窗口 wgpu Vulkan 设备（`Instance::new(backends = VULKAN)`，无 surface）；**瓦片渲染器**：`build_tile_mesh` 从 `WorldState` 建面剔除后的四边形（顶点 32B = pos3+uv2+color3，color = tint×光照×方向光），按 **X / Y / Z 三组轴范围** 做 3 次 `pass.draw`；1024² 图集纹理 nearest 采样（alpha<0.1 discard）+ Depth32Float 深度缓冲；手算 MVP（`view_projection`）；上传线程 `queue.write_texture` 更新图集；保留 busy-skip（consumed timeline）；`set_shared_image` 用 `wgpu-hal::vulkan::Device::texture_from_dmabuf_fd` + `wgpu::Device::create_texture_from_hal::<Vulkan>` 包装导入纹理
 - 依赖：`wgpu 31.0.1`（`std`,`vulkan`,`wgsl`）、`ash 0.38`、`pollster 0.4`；`[patch.crates-io] wgpu-hal = ../vendor/wgpu-hal`（upstream 31.0.1 + 一处补丁：设备扩展启用 `VK_KHR_external_semaphore_fd`）
 - `.cargo/config.toml`：NDK `aarch64-linux-android24-clang` 链接器 + USTC crates 源
 
 ### 跨层共享（DMA-BUF 桥）
 
 1. `VkLibrarySharedImage.create(w, h)`（`net.vulkanmod.vklibrary`）建 `VK_FORMAT_R8G8B8A8_UNORM` 线性 `VkImage`：`VkExternalMemoryImageCreateInfo(DMA_BUF)` + `VkExportMemoryAllocateInfo` 专用分配 → `vkGetMemoryFdKHR` 导出 fd → `vkGetImageSubresourceLayout` 取 stride/offset（modifier = `DRM_FORMAT_MOD_LINEAR` = 0）；包成 `VkLibraryGpuTexture`（不拥有 image/memory，初始 layout 记作 `SHADER_READ_ONLY_OPTIMAL`）与 view。
-2. `RenderSync.importFd(RustFrame.semaphoreFd())` 导入 Rust 的 timeline semaphore；`RustFrame.sharedImage(fd, modifier, stride, offset, w, h)` 让 Rust 把同一块 dmabuf 导入为 wgpu 渲染目标。
-3. 每帧：Rust 渲染 → signal timeline → `RenderSync.waitFor(frameId)` → `RustCompositor.blit()` 采样同一块显存。
+2. `RenderSync.importFd(RustFrame.semaphoreFd())` / `importConsumedFd(RustFrame.consumedSemaphoreFd())` 导入 Rust 的「渲染完成」与「消费完成」两个 timeline；`RustFrame.sharedImage(fd, modifier, stride, offset, w, h)` 让 Rust 把同一块 dmabuf 导入为 wgpu 渲染目标。
+3. 每帧：Rust 渲染 → signal「渲染完成」timeline → Java `waitForGpu(frameId)`（GPU 侧等待）→ blit 采样同一块显存 → 同一提交 signal「消费完成」timeline；Rust 写下一帧前轮询它（`vkGetSemaphoreCounterValue`），未消费完则跳过内容只发空 signal，绝不覆盖正在被采样的纹理，也不会任何一边永久阻塞。
 4. 设备扩展：`DeviceManager.createLogicalDevice` 按设备支持启用 `VK_KHR_external_memory_fd`、`VK_EXT_external_memory_dma_buf`、`VK_KHR_external_semaphore_fd`、`VK_KHR_timeline_semaphore`，并打开 `VkPhysicalDeviceVulkan12Features.timelineSemaphore`。
 
 ---
@@ -147,14 +147,17 @@ WorldFrame.capture（32³ 快照：voxels / light / palette）
       ▼
 WorldSectionDirty.diff(prev, next) ──► 脏 16³ section 列表
       ▼
-ZeroCopyUploadRing：直写 ring 记录
-      [kind=1 u32][section u32][payloadBytes u32][reserved u32] + 16³ shorts(voxels) + 16³ bytes(light)
-      记录长 16 + 8192 + 4096 = 12304 B，写一张 record 一次 lr_flush
+ZeroCopyUploadRing：直写 ring 记录（16 字节头 [kind u32][index u32][payloadBytes u32][reserved u32]）
+      · kind=1 section 体素：16³ 个 u32 = palette_id | (light<<16)（0=空气），16384 B
+      · kind=2 调色板：paletteSize×20 B（每项 = 6 个面的 u16 瓦片编号 + u32 tint + u8 layer）
+      · kind=3 图集：1024² RGBA = 4 MiB（pattern table，tile%64 / tile/64 定位 16×16 瓦片）
+      每张 record 一次 lr_flush
       ▼
-Rust：上传线程取 ring 段（待接入 GPU buffer 写入）
-Rust：渲染线程 wgpu 渲染到导入的共享纹理 → queue.submit（signal timeline = frame_id）
+Rust：上传线程 parse_record → WorldState（section 散列）/ 调色板 / queue.write_texture(图集)
+Rust：渲染线程 dirty 时 build_tile_mesh（面剔除 → 顶点缓冲，按 X/Y/Z 三组）→
+      3 次 draw（Depth32Float）到导入的共享纹理 → queue.submit（signal timeline = frame_id）
       ▼
-Java：RenderSync.waitFor(frame_id) ─► RustCompositor.blit()
+Java：RenderSync.waitForGpu(frame_id) ─► armConsumedSignal(frame_id) ─► RustCompositor.blit()
       RenderPass(mainRenderTarget) → setPipeline(GUI_TEXTURED)
       → DrawContext.setContext(pass, pipeline)  [Sodium VK 后端 → VkLibrary pass 的 cmdBuf/layout]
       → bindTexture("Sampler0", sharedView, sampler) → drawIndexed → endDraw
@@ -223,7 +226,7 @@ build.sh gradle/ ...         构建脚本
 
 - VkLibrary 接口层与 26.2 渲染器移植：已在 Mali-G57 真机跑通设备创建、管线编译、命令提交、零拷贝呈现链路（历史记录）。
 - Sodium：已整体并入（第二 modId），兼容层（Vulkan 路径选择 + VkDrawContext 绑定 + push constant 预留）；合并后**尚未真机回归**。
-- Rust 渲染外包：新 C ABI、上传环、timeline semaphore、DMA-BUF 共享图像、Sodium DrawContext 合成链路已接好；`rust/lodrender` 当前渲染器是**清屏占位**（Horizon 渲染链尚未搬入），上传线程 TODO（只消费 ring 未写 GPU buffer）；`RenderSync` 是 CPU wait；blit 是独立 pass（待并入主 pass）。
+- Rust 渲染外包：新 C ABI、上传环、双向 timeline semaphore、DMA-BUF 共享图像、Sodium DrawContext 合成链路已接好；渲染器已从 ray-march 换成**瓦片（tile）渲染**：调色板给每面瓦片编号 + 1024² 图集采样、面剔除、按 X/Y/Z 三组 3 次 draw、深度缓冲；同步为双向 GPU timeline（Java 等渲染完成、Rust 轮询消费完成）+ 看门狗；**瓦片版已编译但尚未真机验证**；blit 仍是独立 pass（待并入主 pass）。
 - 线性 dmabuf 作为颜色附件需要设备支持（`VK_FORMAT_R8G8B8A8_UNORM` 的 linear tiling 支持 COLOR_ATTACHMENT）；不支持时自动回退（`showing()` 保持 false，MC 原渲染照常）。
 - `liblodrender.so` 已随 jar 发布（`aarch64-linux-android`，wgpu 31 Vulkan 设备，无窗口离屏）。
 

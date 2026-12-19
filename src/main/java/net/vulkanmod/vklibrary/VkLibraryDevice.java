@@ -238,6 +238,29 @@ public final class VkLibraryDevice implements GpuDeviceBackend {
     }
     VkLibraryCommandEncoder encoder() { return commandEncoder; }
 
+    /**
+     * 挂一个 timeline semaphore 的 GPU 侧等待到下一次提交。
+     *
+     * <p>供 lod 渲染外包使用：Rust 侧写完 DMA-BUF 共享纹理后 signal 该 timeline，
+     * 这里在 VkLibrary 主 pass 采样前 wait，跨 device 同步全程留在 GPU 侧，
+     * 消除 CPU 阻塞（{@code vkWaitSemaphoresKHR}）。
+     */
+    public static void waitForLodFrame(long semaphore, long value) {
+        if (INSTANCE == null || semaphore == VK_NULL_HANDLE || value <= 0) return;
+        INSTANCE.commandEncoder.waitForTimeline(semaphore, value);
+    }
+
+    /**
+     * 在下一次 VkLibrary 提交里 signal「消费完成」timeline semaphore（lod 共享纹理反向同步）。
+     *
+     * <p>Rust 写共享纹理前会轮询该 timeline：Java 的 blit 提交完成（GPU 读完纹理）之前，
+     * Rust 不会再覆盖同一块纹理。
+     */
+    public static void signalLodConsumed(long semaphore, long value) {
+        if (INSTANCE == null || semaphore == VK_NULL_HANDLE || value <= 0) return;
+        INSTANCE.commandEncoder.signalTimeline(semaphore, value);
+    }
+
     @Override public CommandEncoderBackend createCommandEncoder() { ensureOpen(); return commandEncoder; }
     @Override public GpuSampler createSampler(AddressMode u, AddressMode v, FilterMode min, FilterMode mag, int anisotropy, OptionalDouble maxLod) {
         ensureOpen(); return new VkLibraryGpuSampler(this, u, v, min, mag, anisotropy, maxLod);

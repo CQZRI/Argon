@@ -22,8 +22,10 @@ public final class RustFramePipeline {
 
     private static final int SECTION_HEADER = 16;
     private static final int SECTION_VOXELS = SECTION * SECTION * SECTION;
-    private static final int SECTION_PAYLOAD = SECTION_VOXELS * 2 + SECTION_VOXELS;
+    private static final int SECTION_PAYLOAD = SECTION_VOXELS * 4;
     private static final int KIND_VOXEL_SECTION = 1;
+    private static final int KIND_PALETTE = 2;
+    private static final int KIND_ATLAS = 3;
 
     private static boolean started;
     private static ClientLevel level;
@@ -34,6 +36,9 @@ public final class RustFramePipeline {
     private static ZeroCopyUploadRing ring;
     private static WorldSectionDirty dirty;
     private static WorldFrame.Snapshot lastSnapshot;
+    /** 上次发给 Rust 的调色板项数；改变（新方块类型出现）时重发调色板 + 图集。 */
+    private static int sentPaletteSize = -1;
+    private static boolean sentAtlas;
     private static int captureTick;
     private static long frameId;
     private static boolean ringFullAnnounced;
@@ -123,7 +128,12 @@ public final class RustFramePipeline {
         }
         submit(minecraft, width, height);
         if (showing()) {
-            RenderSync.waitFor(frameId);
+            // GPU-GPU 同步：把「等 Rust timeline 到 frameId」挂到下一次提交，
+            // blit 的采样在同一提交的 fragment 阶段前自动等待，CPU 零阻塞。
+            RenderSync.waitForGpu(frameId);
+            // 反向同步：同一提交在 blit 完成后 signal「消费完成」timeline，
+            // Rust 写共享纹理前轮询它，不会覆盖还在被采样的纹理。
+            RenderSync.armConsumedSignal(frameId);
             RustCompositor.blit();
         }
     }
@@ -143,7 +153,9 @@ public final class RustFramePipeline {
                 sharedImage = null;
             }
             VkLibrarySharedImage image = VkLibrarySharedImage.create(width, height);
-            if (!RenderSync.importFd(RustFrame.semaphoreFd())) {
+            if (!RenderSync.importFd(RustFrame.semaphoreFd())
+                    || !RenderSync.importConsumedFd(RustFrame.consumedSemaphoreFd())) {
+                RenderSync.close();
                 image.close();
                 sharedFailed = true;
                 return;
@@ -182,6 +194,15 @@ public final class RustFramePipeline {
         } else {
             dirty.diff(lastSnapshot.voxels(), snapshot.voxels());
         }
+        // 瓦片数据：调色板（每项 6 个面的瓦片编号 + tint）+ 1024² 图集（pattern table）。
+        if (!sendPalette(snapshot)) {
+            dirty.markAll();
+            return;
+        }
+        if (!sendAtlas()) {
+            dirty.markAll();
+            return;
+        }
         int[] sections = dirty.drain();
         for (int section : sections) {
             if (!writeSection(section, snapshot)) {
@@ -192,8 +213,65 @@ public final class RustFramePipeline {
     }
 
     /**
-     * 把一个 16³ section 写成 ring 记录（零拷贝直写）：
-     * {@code [kind u32][section u32][payloadBytes u32][reserved u32] + voxels shorts + light bytes}。
+     * 发送调色板表（kind=2）：每项 20 字节 = 6 个面各自的 u16 瓦片编号 + u32 tint + u8 layer。
+     * 只有 paletteSize 变化（出现新方块类型）时才重发。失败（ring 满）返回 false，下帧重试。
+     */
+    private static boolean sendPalette(WorldFrame.Snapshot snapshot) {
+        int size = snapshot.paletteSize();
+        if (size == sentPaletteSize) {
+            return true;
+        }
+        byte[] palette = snapshot.palette();
+        int len = Math.min(palette.length, size * 20);
+        if (!writeRecord(KIND_PALETTE, 0, palette, 0, len)) {
+            return false;
+        }
+        sentPaletteSize = size;
+        return true;
+    }
+
+    /** 发送 1024² 块图集（kind=3，RGBA）。只在首次（或调色板增长时）发一次。 */
+    private static boolean sendAtlas() {
+        if (sentAtlas) {
+            return true;
+        }
+        byte[] atlas = BlockAtlas.rgba();
+        if (!writeRecord(KIND_ATLAS, 0, atlas, 0, atlas.length)) {
+            return false;
+        }
+        sentAtlas = true;
+        return true;
+    }
+
+    /** 写一条 ring 记录：[kind u32][index u32][payloadBytes u32][reserved u32] + payload。 */
+    private static boolean writeRecord(int kind, int index, byte[] payload, int off, int len) {
+        int record = SECTION_HEADER + len;
+        int offset = ring.claim(record);
+        if (offset < 0) {
+            if (!ringFullAnnounced) {
+                ringFullAnnounced = true;
+                System.out.println("[lod] upload ring full (" + ring.capacity() + " bytes), dropping updates");
+            }
+            return false;
+        }
+        ringFullAnnounced = false;
+        MemorySegment seg = ring.slice(offset, record);
+        seg.set(ValueLayout.JAVA_INT_UNALIGNED, 0, kind);
+        seg.set(ValueLayout.JAVA_INT_UNALIGNED, 4, index);
+        seg.set(ValueLayout.JAVA_INT_UNALIGNED, 8, len);
+        seg.set(ValueLayout.JAVA_INT_UNALIGNED, 12, 0);
+        MemorySegment.copy(payload, off, seg, ValueLayout.JAVA_BYTE, SECTION_HEADER, len);
+        ring.publish(offset, record);
+        return true;
+    }
+
+    /**
+     * 把一个 16³ section 写成 ring 记录（kind=1，零拷贝直写）：
+     * {@code [kind u32][section u32][payloadBytes u32][reserved u32] + 16³ 个 u32}，
+     * 每个体素 {@code palette_id | (light << 16)}，0 表示空气。
+     *
+     * <p>Rust 侧把 id 还原成 32³ 世界状态，按调色板的 6 个面瓦片编号从 1024² 图集取样：
+     * 这是老主机「pattern table（图集）+ nametable（体素网格）」的瓦片思路。
      */
     private static boolean writeSection(int sectionIndex, WorldFrame.Snapshot snapshot) {
         int per = GRID / SECTION;
@@ -223,17 +301,10 @@ public final class RustFramePipeline {
             for (int z = 0; z < SECTION; z++) {
                 int row = ((sy * SECTION + y) * GRID + (sz * SECTION + z)) * GRID + sx * SECTION;
                 for (int x = 0; x < SECTION; x++) {
-                    seg.set(ValueLayout.JAVA_SHORT_UNALIGNED, p, voxels[row + x]);
-                    p += 2;
-                }
-            }
-        }
-        for (int y = 0; y < SECTION; y++) {
-            for (int z = 0; z < SECTION; z++) {
-                int row = ((sy * SECTION + y) * GRID + (sz * SECTION + z)) * GRID + sx * SECTION;
-                for (int x = 0; x < SECTION; x++) {
-                    seg.set(ValueLayout.JAVA_BYTE, p, light[row + x]);
-                    p += 1;
+                    int id = voxels[row + x] & 0xFFFF;
+                    int packed = id == 0 ? 0 : (id | ((light[row + x] & 0xFF) << 16));
+                    seg.set(ValueLayout.JAVA_INT_UNALIGNED, p, packed);
+                    p += 4;
                 }
             }
         }

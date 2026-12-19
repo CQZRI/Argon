@@ -26,7 +26,7 @@ public final class RustFrame {
     /**
      * InitCfg 布局（rust/lodrender/src/lib.rs 用 offset_of!/size_of 编译期校验）：
      * offset 0 ring_bytes(u64) | 8 ring_ptr(u64) | 16 semaphore_fd(i32) |
-     * 20 offscreen(u8) | 24 max_sections(u32) | size 32。
+     * 20 offscreen(u8) | 24 max_sections(u32) | 28 consumed_semaphore_fd(i32) | size 32。
      */
     private static final MemoryLayout INIT_CFG = MemoryLayout.structLayout(
             ValueLayout.JAVA_LONG.withName("ring_bytes"),
@@ -35,7 +35,7 @@ public final class RustFrame {
             ValueLayout.JAVA_BYTE.withName("offscreen"),
             MemoryLayout.paddingLayout(3),
             ValueLayout.JAVA_INT.withName("max_sections"),
-            MemoryLayout.paddingLayout(4));
+            ValueLayout.JAVA_INT.withName("consumed_semaphore_fd"));
 
     private static final long DEFAULT_RING_BYTES = 8L << 20;
 
@@ -56,6 +56,7 @@ public final class RustFrame {
     private static long ringPtr;
     private static int ringCapacity;
     private static int semaphoreFd = -1;
+    private static int consumedSemaphoreFd = -1;
     private static String status = "unavailable";
 
     private RustFrame() {
@@ -106,6 +107,7 @@ public final class RustFrame {
             cfg.set(ValueLayout.JAVA_INT, 16, -1);
             cfg.set(ValueLayout.JAVA_BYTE, 20, (byte) 1); // offscreen
             cfg.set(ValueLayout.JAVA_INT, 24, 256);       // max_sections
+            cfg.set(ValueLayout.JAVA_INT, 28, -1);        // consumed_semaphore_fd (out)
 
             MemorySegment result = (MemorySegment) lrInit.invokeExact(cfg);
             if (result.address() == 0L) {
@@ -115,7 +117,9 @@ public final class RustFrame {
             ringPtr = cfg.get(ValueLayout.JAVA_LONG, 8);
             ringCapacity = bytes;
             semaphoreFd = cfg.get(ValueLayout.JAVA_INT, 16);
-            status = "ready (" + path.getFileName() + ", ring=" + bytes + ", sem=" + semaphoreFd + ")";
+            consumedSemaphoreFd = cfg.get(ValueLayout.JAVA_INT, 28);
+            status = "ready (" + path.getFileName() + ", ring=" + bytes + ", sem=" + semaphoreFd
+                    + ", consumed=" + consumedSemaphoreFd + ")";
         } catch (Throwable failure) {
             status = "unavailable: " + failure;
             pipeline = 0L;
@@ -145,6 +149,11 @@ public final class RustFrame {
 
     public static int semaphoreFd() {
         return semaphoreFd;
+    }
+
+    /** 「消费完成」timeline 的 fd：Java 在 blit 提交里 signal，Rust 写共享纹理前轮询它。 */
+    public static int consumedSemaphoreFd() {
+        return consumedSemaphoreFd;
     }
 
     /** 通知 Rust 上传线程消费 ring 的 [offset, offset+len)；返回已消费游标。 */

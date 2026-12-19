@@ -11,6 +11,7 @@ import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.*;
 
 import java.nio.ByteBuffer;
+import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
@@ -32,6 +33,12 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
     private boolean renderPassOpen;
     private long waitSemaphore;
     private long signalSemaphore;
+    /** timeline semaphore 的 GPU 侧等待（跨 device 同步：等 Rust lod 帧写完共享纹理）。 */
+    private long timelineWaitSemaphore;
+    private long timelineWaitValue;
+    /** 「消费完成」timeline semaphore 的 GPU 侧 signal（blit 提交里 signal，Rust 据此复用共享纹理）。 */
+    private long timelineSignalSemaphore;
+    private long timelineSignalValue;
     private VkLibraryRenderPass activeRenderPass;
     private long recordingSerial = 1;
     private long completedSerial;
@@ -119,6 +126,40 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
         signalSemaphore = semaphore;
     }
 
+    /**
+     * 挂一个 timeline semaphore 的 GPU 侧等待到下一次 submit。
+     *
+     * <p>与 {@link #waitFor}（surface acquire 的二元信号量）正交：二者可同时存在，
+     * 提交时用 {@code VkTimelineSemaphoreSubmitInfo} 指定 timeline wait 值。
+     * 每帧只保留一次等待；同帧重复调用取更大的值（等待更晚完成的帧）。
+     */
+    void waitForTimeline(long semaphore, long value) {
+        if (semaphore == NULL || value <= 0) return;
+        if (timelineWaitSemaphore != NULL) {
+            timelineWaitValue = Math.max(timelineWaitValue, value);
+            return;
+        }
+        timelineWaitSemaphore = semaphore;
+        timelineWaitValue = value;
+    }
+
+    /**
+     * 在本次 submit 里 signal 一个 timeline semaphore 到 {@code value}。
+     *
+     * <p>与 {@link #signal}（surface present 的二元信号量）正交：可同时存在，
+     * 提交时用 {@code VkTimelineSemaphoreSubmitInfo} 的 signal values 指定值。
+     * 同帧重复调用取更大的值。
+     */
+    void signalTimeline(long semaphore, long value) {
+        if (semaphore == NULL || value <= 0) return;
+        if (timelineSignalSemaphore != NULL) {
+            timelineSignalValue = Math.max(timelineSignalValue, value);
+            return;
+        }
+        timelineSignalSemaphore = semaphore;
+        timelineSignalValue = value;
+    }
+
     @Override public void submit() {
         if (destroyed) throw new IllegalStateException("VkLibrary command encoder is destroyed");
         boolean logSubmit = diagnosticSubmits < 12 && net.vulkanmod.vulkan.VkOptions.probes();
@@ -133,12 +174,62 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
             VkSubmitInfo submit = VkSubmitInfo.calloc(stack).sType$Default().pCommandBuffers(stack.pointers(commandBuffer));
             long acquire = context.isShared()
                     ? net.vulkanmod.vulkan.Renderer.getInstance().takeAcquireSemaphore() : waitSemaphore;
-            if (acquire != NULL) {
-                submit.waitSemaphoreCount(1).pWaitSemaphores(stack.longs(acquire));
-                submit.pWaitDstStageMask(stack.ints(context.isShared()
-                        ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT));
+            boolean hasTimelineWait = timelineWaitSemaphore != NULL;
+            boolean hasTimelineSignal = timelineSignalSemaphore != NULL;
+            int waitCount = (acquire != NULL ? 1 : 0) + (hasTimelineWait ? 1 : 0);
+            int signalCount = (signalSemaphore != NULL ? 1 : 0) + (hasTimelineSignal ? 1 : 0);
+
+            if (hasTimelineWait || hasTimelineSignal) {
+                // VkTimelineSemaphoreSubmitInfo 的 values 数组与 pWaitSemaphores / pSignalSemaphores
+                // 一一对应：二元信号量对应位置的值被忽略（填 0），timeline 填实际值。
+                VkTimelineSemaphoreSubmitInfo timelineInfo = VkTimelineSemaphoreSubmitInfo.calloc(stack).sType$Default();
+                if (waitCount > 0) {
+                    LongBuffer waitValues = stack.mallocLong(waitCount);
+                    int i = 0;
+                    if (acquire != NULL) waitValues.put(i++, 0L);
+                    if (hasTimelineWait) waitValues.put(i, timelineWaitValue);
+                    waitValues.flip();
+                    timelineInfo.waitSemaphoreValueCount(waitCount).pWaitSemaphoreValues(waitValues);
+                }
+                if (signalCount > 0) {
+                    LongBuffer signalValues = stack.mallocLong(signalCount);
+                    int i = 0;
+                    if (signalSemaphore != NULL) signalValues.put(i++, 0L);
+                    if (hasTimelineSignal) signalValues.put(i, timelineSignalValue);
+                    signalValues.flip();
+                    timelineInfo.signalSemaphoreValueCount(signalCount).pSignalSemaphoreValues(signalValues);
+                }
+                submit.pNext(timelineInfo.address());
             }
-            if (signalSemaphore != NULL) submit.pSignalSemaphores(stack.longs(signalSemaphore));
+            if (waitCount > 0) {
+                LongBuffer waits = stack.mallocLong(waitCount);
+                IntBuffer stages = stack.mallocInt(waitCount);
+                int i = 0;
+                if (acquire != NULL) {
+                    waits.put(i, acquire);
+                    stages.put(i, context.isShared()
+                            ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    i++;
+                }
+                if (hasTimelineWait) {
+                    // 等 Rust 写完共享纹理后才允许本提交的任何命令（含 render pass 开头的
+                    // image layout 转换 / 采样）开始：ALL_COMMANDS 兼顾布局转换的正确性。
+                    waits.put(i, timelineWaitSemaphore);
+                    stages.put(i, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    i++;
+                }
+                waits.flip();
+                stages.flip();
+                submit.waitSemaphoreCount(waitCount).pWaitSemaphores(waits).pWaitDstStageMask(stages);
+            }
+            if (signalCount > 0) {
+                LongBuffer signals = stack.mallocLong(signalCount);
+                int i = 0;
+                if (signalSemaphore != NULL) signals.put(i++, signalSemaphore);
+                if (hasTimelineSignal) signals.put(i, timelineSignalSemaphore);
+                signals.flip();
+                submit.pSignalSemaphores(signals);
+            }
             check(vkQueueSubmit(context.graphicsQueue(), submit, slot.fence), "vkQueueSubmit");
         }
         VkLibraryFrameStats.workSubmitted();
@@ -148,6 +239,10 @@ final class VkLibraryCommandEncoder implements CommandEncoderBackend {
         slot.serial = recordingSerial++;
         slot.inFlight = true;
         waitSemaphore = signalSemaphore = NULL;
+        timelineWaitSemaphore = NULL;
+        timelineWaitValue = 0;
+        timelineSignalSemaphore = NULL;
+        timelineSignalValue = 0;
         prepareSlot((slotIndex + 1) % SUBMIT_SLOTS);
     }
 
