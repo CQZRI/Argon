@@ -45,26 +45,44 @@ build_native() {
     echo "[native] ok"
 }
 
+RUST_BIN="${RUST_BIN:-/opt/rust195/bin}"
+RUST_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/lodrender-target}"
+
+build_rust() {
+    echo "[rust] cargo build lodrender (aarch64-linux-android)"
+    require "$RUST_BIN/cargo" "Rust 1.95 工具链（/opt/rust195）"
+    ( cd "$P/rust/lodrender" && PATH="$RUST_BIN:$PATH" CARGO_TARGET_DIR="$RUST_TARGET_DIR" \
+        cargo build --release --target aarch64-linux-android )
+    mkdir -p "$P/src/main/resources/lod/native/linux-arm64"
+    cp "$RUST_TARGET_DIR/aarch64-linux-android/release/liblodrender.so" \
+        "$P/src/main/resources/lod/native/linux-arm64/liblodrender.so"
+    echo "[rust] ok"
+}
+
 build_jar() {
     echo "[java] 编译 (release $JAVA_RELEASE)"
     require "$LIB_DIR" "MC 依赖库目录"
     require "$MC_JAR" "Minecraft 26.2 jar"
     local cp
-    cp="$(find "$LIB_DIR" -name '*.jar' | tr '\n' ':')$MC_JAR:$(ls libs/ffapi/*.jar 2>/dev/null | tr '\n' ':')/root/workspace/lod/libs/annotations-24.1.0.jar"
+    cp="$(find "$LIB_DIR" -name '*.jar' | tr '\n' ':')$MC_JAR:$(ls libs/ffapi/*.jar 2>/dev/null | tr '\n' ':')libs/annotations-24.1.0.jar:libs/lod-prebuilt:libs/sodium-prebuilt"
     rm -rf /tmp/vkbuild && mkdir -p /tmp/vkbuild
     javac -nowarn --release "$JAVA_RELEASE" -cp "$cp" -d /tmp/vkbuild \
         $(find src/main/java -name "*.java" | tr '\n' ' ')
     echo "[java] 打包"
     rm -f "$OUT_JAR"
-    ( cd /tmp/vkbuild && zip -q "$OUT_JAR" $(find net -name "*.class") )
+    ( cd /tmp/vkbuild && zip -q "$OUT_JAR" $(find net lod -name "*.class") )
+    ( cd "$P/libs/lod-prebuilt" && zip -q -r "$OUT_JAR" lod )
+    ( cd "$P/libs/sodium-prebuilt" && zip -q -r "$OUT_JAR" \
+        net assets META-INF LICENSE.md sodium-icon.png config-icon.png \
+        sodium-common.mixins.json sodium-neoforge.mixins.json sodium-frapi.mixins.json )
     ( cd "$P/src/main/resources" && zip -q -r "$OUT_JAR" \
-        assets linux META-INF vulkanmod.mixins.json vklibrary-sodium.mixins.json vulkanmod.accesswidener )
+        assets linux lod META-INF vulkanmod.mixins.json vklibrary-sodium.mixins.json vklibrary-lod.mixins.json vulkanmod.accesswidener )
 }
 
 verify() {
     echo "[verify] 产物一致性"
     unzip -t "$OUT_JAR" | tail -1
-    for entry in META-INF/neoforge.mods.toml vulkanmod.mixins.json vklibrary-sodium.mixins.json linux/arm64/libvulkanmod_native.so; do
+    for entry in META-INF/neoforge.mods.toml vulkanmod.mixins.json vklibrary-sodium.mixins.json linux/arm64/libvulkanmod_native.so sodium-common.mixins.json net/caffeinemc/mods/sodium/neoforge/SodiumForgeMod.class lod/mod/LodProbeMod.class META-INF/services/net.caffeinemc.mods.sodium.client.services.PlatformRuntimeInformation; do
         if unzip -l "$OUT_JAR" | grep -q "$entry"; then
             echo "  ok  $entry"
         else
@@ -77,7 +95,8 @@ verify() {
 
 case "$MODE" in
     --native-only) build_native ;;
+    --rust-only)   build_rust ;;
     --jar-only)    build_jar; verify ;;
-    all|"")        build_native; build_jar; verify ;;
+    all|"")        build_native; build_rust; build_jar; verify ;;
     *) echo "未知模式: $MODE" >&2; exit 1 ;;
 esac

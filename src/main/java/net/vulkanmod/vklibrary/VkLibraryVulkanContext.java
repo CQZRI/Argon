@@ -154,7 +154,8 @@ public final class VkLibraryVulkanContext implements AutoCloseable {
             this.fillModeNonSolid = false;
             this.multiDrawIndirect = false;
             this.vertexAttributeDivisor = false;
-            this.enabledExtensions = Set.of();
+            Set<String> sharedExtensions = net.vulkanmod.vulkan.device.DeviceManager.enabledExtensions();
+            this.enabledExtensions = sharedExtensions != null ? Set.copyOf(sharedExtensions) : Set.of();
             createCommandPool();
         } catch (Throwable failure) {
             close();

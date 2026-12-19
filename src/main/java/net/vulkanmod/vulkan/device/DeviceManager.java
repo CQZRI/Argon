@@ -178,6 +178,7 @@ public abstract class DeviceManager {
             VkPhysicalDeviceVulkan12Features deviceVulkan12Features = VkPhysicalDeviceVulkan12Features.calloc(stack);
             deviceVulkan12Features.sType$Default();
             deviceVulkan12Features.hostQueryReset(true);
+            deviceVulkan12Features.timelineSemaphore(device.availableFeatures12.timelineSemaphore());
 
             VkPhysicalDeviceFeatures2 deviceFeatures = VkPhysicalDeviceFeatures2.calloc(stack);
             deviceFeatures.sType$Default();
@@ -236,6 +237,20 @@ public abstract class DeviceManager {
 
             if (device.hasExtension("VK_EXT_multi_draw")) {
                 enabledExtensions.add("VK_EXT_multi_draw");
+            }
+
+            // lodrender 桥接：DMA-BUF 共享图像 + timeline semaphore 跨 device 同步。
+            if (device.hasExtension("VK_KHR_external_memory_fd")) {
+                enabledExtensions.add("VK_KHR_external_memory_fd");
+            }
+            if (device.hasExtension("VK_EXT_external_memory_dma_buf")) {
+                enabledExtensions.add("VK_EXT_external_memory_dma_buf");
+            }
+            if (device.hasExtension("VK_KHR_external_semaphore_fd")) {
+                enabledExtensions.add("VK_KHR_external_semaphore_fd");
+            }
+            if (device.hasExtension("VK_KHR_timeline_semaphore")) {
+                enabledExtensions.add("VK_KHR_timeline_semaphore");
             }
 
             createInfo.ppEnabledExtensionNames(asPointerBuffer(enabledExtensions));

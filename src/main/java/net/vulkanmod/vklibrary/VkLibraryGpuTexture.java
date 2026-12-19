@@ -25,6 +25,8 @@ final class VkLibraryGpuTexture extends GpuTexture {
     private boolean closed;
     private boolean destroyed;
     private final net.vulkanmod.vulkan.texture.VulkanImage externalImage;
+    /// 是否拥有 image/memory 的生命周期（共享镜像由 VkLibrarySharedImage 管）。
+    private final boolean ownsImage;
 
     VkLibraryGpuTexture(VkLibraryDevice device, int usage, String label, GpuFormat format,
                        int width, int height, int depthOrLayers, int mipLevels) {
@@ -62,6 +64,7 @@ final class VkLibraryGpuTexture extends GpuTexture {
         image = createdImage;
         memory = allocatedMemory;
         externalImage = null;
+        ownsImage = true;
     }
 
     /** 包装 VulkanMod 渲染器持有的图像（不拥有其生命周期）。 */
@@ -79,6 +82,23 @@ final class VkLibraryGpuTexture extends GpuTexture {
         this.image = image.getId();
         this.memory = NULL;
         this.externalImage = image;
+        ownsImage = false;
+    }
+
+    /** 包装一块外部（DMA-BUF 共享）VkImage：不拥有 image/memory 的生命周期。 */
+    static VkLibraryGpuTexture wrapSharedImage(VkLibraryDevice device, int width, int height, long image, int initialLayout) {
+        return new VkLibraryGpuTexture(device, width, height, image, initialLayout);
+    }
+
+    private VkLibraryGpuTexture(VkLibraryDevice device, int width, int height, long image, int initialLayout) {
+        super(GpuTexture.USAGE_TEXTURE_BINDING, "lod-shared-frame", GpuFormat.RGBA8_UNORM, width, height, 1, 1);
+        this.device = device;
+        this.context = device.context();
+        this.image = image;
+        this.memory = NULL;
+        this.externalImage = null;
+        this.layout = initialLayout;
+        this.ownsImage = false;
     }
 
     private static void check(int result, String operation) {
@@ -117,7 +137,7 @@ final class VkLibraryGpuTexture extends GpuTexture {
     }
 
     private void destroyNow() {
-        if (isExternal()) return;
+        if (!ownsImage) return;
         vkDestroyImage(context.device(), image, null);
         vkFreeMemory(context.device(), memory, null);
     }

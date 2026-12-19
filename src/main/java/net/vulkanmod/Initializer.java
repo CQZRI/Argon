@@ -135,6 +135,12 @@ public class Initializer {
         }
 
         UpdateChecker.checkForUpdates();
+
+        try {
+            new lod.mod.LodProbeMod();
+        } catch (Throwable t) {
+            LOGGER.warn("LOD probe init failed", t);
+        }
     }
 
     private static Config loadConfig(Path path) {

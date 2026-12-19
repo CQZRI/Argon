@@ -33,6 +33,11 @@ bin/
 run/
 
 # 构建产物与本地环境
-src/main/resources/linux/arm64/*.so
 *.log
 *.tgz
+
+# 本地 NDK 分卷（体积过大，不入库）
+ndk/
+
+# rust 构建目录
+rust/lodrender/target/

@@ -27,21 +27,49 @@ ordering = "BEFORE"
 side = "CLIENT"
 
 [[dependencies.vulkanmod]]
-modId = "sodium"
-type = "required"
-versionRange = "[0.9.1,)"
-ordering = "NONE"
-side = "CLIENT"
-
-[[dependencies.vulkanmod]]
 modId = "minecraft"
 type = "required"
 versionRange = "[26.2,)"
 ordering = "NONE"
 side = "CLIENT"
 
+[[mods]]
+modId = "sodium"
+version = "0.9.2+mc26.2"
+displayName = "Sodium"
+logoFile = "sodium-icon.png"
+authors = "JellySquid (jellysquid3), IMS212"
+credits = "bytzo, PepperCode1, FlashyReese, altrisi, Grayray75, Madis0, Johni0702, comp500, coderbot16, Moulberry, MCRcortex, Altirix, embeddedt, pajicadvance, Kroppeb, douira, burgerindividual, TwistedZero, Leo40Git, haykam821, muzikbike"
+description = '''
+Sodium is a powerful rendering engine for Minecraft which improves frame rates and reduces lag spikes.
+'''
+
+[modproperties.sodium]
+"fabric-renderer-api-v1:contains_renderer" = true
+"fabric:provides" = ["indium"]
+
+[[dependencies.sodium]]
+modId = "neoforge"
+type = "required"
+versionRange = "[26.1.2.10-beta,)"
+ordering = "NONE"
+side = "BOTH"
+
 [[mixins]]
 config = "vulkanmod.mixins.json"
 
 [[mixins]]
 config = "vklibrary-sodium.mixins.json"
+
+[[mixins]]
+config = "vklibrary-lod.mixins.json"
+
+[[mixins]]
+config = "sodium-common.mixins.json"
+
+[[mixins]]
+config = "sodium-neoforge.mixins.json"
+
+[[mixins]]
+config = "sodium-frapi.mixins.json"
+requiredMods = ["fabric_renderer_api_v1"]

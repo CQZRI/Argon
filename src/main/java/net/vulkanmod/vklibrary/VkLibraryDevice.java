@@ -186,7 +186,7 @@ public final class VkLibraryDevice implements GpuDeviceBackend {
                 + " VkLibrary " + VkLibraryVersion.get();
     }
 
-    VkLibraryVulkanContext context() { return context; }
+    public VkLibraryVulkanContext context() { return context; }
     VkLibraryDescriptorCache descriptorCache() { return descriptorCache; }
 
     /**

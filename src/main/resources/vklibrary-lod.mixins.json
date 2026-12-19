@@ -1,0 +1,14 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "lod.mixins",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "game.LevelRendererMixin",
+    "game.GameRendererMixin",
+    "ai.PathFinderMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

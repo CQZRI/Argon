@@ -1,0 +1,20 @@
+[package]
+name = "lodrender"
+version = "0.2.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
+ash = "0.38"
+pollster = "0.4"
+
+[patch.crates-io]
+wgpu-hal = { path = "../vendor/wgpu-hal" }
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"
