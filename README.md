@@ -6,7 +6,17 @@ Argon（氩）是 Minecraft 26.2 / NeoForge 的 Vulkan 渲染模组，仓库旧�
 
 ---
 
-## About Argon
+## About Argon / 关于氩
+
+**中文**
+
+氩（Argon）是为买不起好硬件的玩家做的开源 Vulkan 渲染模组。Minecraft 卖了 4.25 亿份、月活 1.55 亿；仅网易中国版就有约 9 亿注册账号。这些玩家中有很大一部分——尤其是用 FCL、PojavLauncher 在安卓手机上玩 Java 版的——靠低端硬件、GLES 驱动和转译层撑着；装上模组，帧数常常掉到 20 帧以下，甚至根本进不去。Argon 就是为了让这个庞大的模组社区通起来。
+
+它跨三种语言共用同一个 Vulkan 设备：Java 负责 Mixin 钩子、渲染状态提取与数据喂送；C++ 原生层负责探测/加载 Vulkan 驱动、创建 Android surface；Rust 渲染器负责地形（16³ section 流式）、天空、雾、选中框、实体、粒子、GUI 图元与上屏。跨 ABI 的结构体、GPU 资源生命周期、驱动坑（比如 Mali r38 的 timeline semaphore）意味着任何一环坏掉都会拖垮整条链。能同时驾驭这三种语言的 AI 代理不多；Argon 从设计、实现、构建、测试到迁移，是一路由 AI 编程代理端到端带下来的。
+
+**进度：** Rust 渲染器已端到端实现——地形（16³ section 流式）、天空/雾、选中框、实体、粒子、GUI 与上屏——与 VkLibrary 共用一个 Vulkan 设备。模组在 Mali-G57 手机上可以加载并启动；Rust 核心 8 个宿主侧单元测试全部通过。渲染路径的真机验证仍在进行中，项目尚未完成。
+
+**English**
 
 Argon (氩) is an open-source Vulkan rendering mod for players who cannot afford good hardware. Minecraft has sold 425 million copies with 155 million monthly active players; NetEase China alone has roughly 900 million registered accounts. A large share of these players—especially those running Java Edition on Android phones via FCL and PojavLauncher—rely on low-end hardware, GLES drivers, and translation layers. With mods, frame rates often drop below 20 FPS or fail to launch. Argon exists to unblock this vast modding community.
 
