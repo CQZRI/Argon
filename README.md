@@ -6,6 +6,16 @@ Argon（氩）是 Minecraft 26.2 / NeoForge 的 Vulkan 渲染模组，仓库旧�
 
 ---
 
+## About Argon
+
+Argon (氩) is an open-source Vulkan rendering mod for players who cannot afford good hardware. Minecraft has sold 425 million copies with 155 million monthly active players; NetEase China alone has roughly 900 million registered accounts. A large share of these players—especially those running Java Edition on Android phones via FCL and PojavLauncher—rely on low-end hardware, GLES drivers, and translation layers. With mods, frame rates often drop below 20 FPS or fail to launch. Argon exists to unblock this vast modding community.
+
+It uses a single Vulkan device across three languages: Java handles Mixin hooks, render-state extraction, and data feeding; the C++ native layer probes/loads Vulkan drivers and creates the Android surface; the Rust renderer handles terrain (16³ section streaming), sky, fog, selection boxes, entities, particles, GUI primitives, and presentation. Cross-ABI structs, GPU resource lifetimes, and driver pitfalls (e.g., Mali r38 timeline semaphores) mean any broken link can break the entire chain. Few AI agents can work across all three languages; Argon has been carried end-to-end by an AI coding agent through design, implementation, build, testing, and migration.
+
+**Progress:** The Rust renderer is implemented end-to-end — terrain (16³ section streaming), sky/fog, selection boxes, entities, particles, GUI and presentation — on one Vulkan device shared with VkLibrary. The mod loads and boots on a Mali-G57 phone; all 8 host-side Rust core unit tests pass. Real-device validation of the renderer path is still in progress; the project is unfinished.
+
+---
+
 ## 一、分层总览
 
 ```
