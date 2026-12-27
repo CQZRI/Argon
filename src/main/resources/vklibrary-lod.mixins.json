@@ -6,7 +6,19 @@
   "client": [
     "game.LevelRendererMixin",
     "game.GameRendererMixin",
-    "ai.PathFinderMixin"
+    "ai.PathFinderMixin",
+    "game.GuiRendererMixin",
+    "game.PostChainMixin",
+    "game.SectionRenderDispatcherMixin",
+    "game.LightmapMixin",
+    "accessor.GuiAccessor",
+    "accessor.GameRendererAccessor",
+    "accessor.GuiRendererInvoker",
+    "accessor.ParticleEngineAccessor",
+    "accessor.ParticleGroupAccessor",
+    "accessor.SingleQuadParticleAccessor",
+    "accessor.LevelExtractorAccessor",
+    "game.LevelChunkMixin"
   ],
   "injectors": {
     "defaultRequire": 0

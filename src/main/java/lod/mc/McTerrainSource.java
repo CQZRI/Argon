@@ -62,16 +62,31 @@ implements TerrainSource {
         if (levelChunk == null || this.sections == null || this.sections.length == 0) {
             return 0;
         }
-        int n4 = Math.max(n3 - 1, this.minY);
-        int n5 = n4 - this.minY >> 4;
-        if (n5 < 0 || n5 >= this.sections.length) {
+        return colorAt(this.sections, this.minY, n & 15, n2 & 15, n3);
+    }
+
+    static void copySurface(LevelChunk chunk, short[] heights, int[] colors) {
+        int minY = chunk.getMinY();
+        LevelChunkSection[] sections = chunk.getSections();
+        Heightmap map = chunk.hasPrimedHeightmap(TYPE) ? chunk.getOrCreateHeightmapUnprimed(TYPE) : null;
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                int i = z * 16 + x;
+                int height = map != null ? map.getFirstAvailable(x, z) : chunk.getHeight(TYPE, x, z) + 1;
+                heights[i] = (short) height;
+                colors[i] = colorAt(sections, minY, x, z, height);
+            }
+        }
+    }
+
+    private static int colorAt(LevelChunkSection[] sections, int minY, int x, int z, int height) {
+        int y = Math.max(height - 1, minY);
+        int index = (y - minY) >> 4;
+        if (index >= sections.length || sections[index] == null) {
             return 0;
         }
-        LevelChunkSection levelChunkSection = this.sections[n5];
-        if (levelChunkSection == null) {
-            return 0;
-        }
-        return levelChunkSection.getBlockState(n & 0xF, n4 & 0xF, n2 & 0xF).getBlock().defaultMapColor().calculateARGBColor(MapColor.Brightness.NORMAL);
+        return sections[index].getBlockState(x, y & 15, z).getBlock().defaultMapColor()
+                .calculateARGBColor(MapColor.Brightness.NORMAL);
     }
 
     private LevelChunk chunkAt(int n, int n2) {

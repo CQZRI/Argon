@@ -7,6 +7,8 @@ import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.levelgen.Heightmap;
+import lod.mc.VrHost;
+import lod.mc.VrSections;
 import net.vulkanmod.render.chunk.ChunkStatusMap;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
@@ -27,11 +29,17 @@ public class ClientChunkCacheM {
                                 Consumer<ClientboundLevelChunkPacketData.BlockEntityTagOutput> consumer,
                                 CallbackInfoReturnable<LevelChunk> cir) {
         ChunkStatusMap.instance().setChunkStatus(x, z, ChunkStatusMap.DATA_READY);
+        if (VrHost.enabled()) {
+            VrSections.markChunkLoaded(x, z);
+        }
     }
 
     @Inject(method = "drop", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/client/multiplayer/ClientChunkCache$Storage;drop(ILnet/minecraft/world/level/chunk/LevelChunk;)V"))
     private void resetChunkStatus(ChunkPos chunkPos, CallbackInfo ci) {
         ChunkStatusMap.instance().resetChunkStatus(chunkPos.x(), chunkPos.z(), ChunkStatusMap.DATA_READY);
+        if (VrHost.enabled()) {
+            VrSections.markChunkRemoved(chunkPos.x(), chunkPos.z());
+        }
     }
 }

@@ -5,7 +5,7 @@ license = "LGPL-3.0"
 [[mods]]
 modId = "vulkanmod"
 version = "0.6.8+26.2-dev.2"
-displayName = "VkLibrary"
+displayName = "Argon X5"
 logoFile = "assets/vulkanmod/icon.png"
 authors = "Collateral, DeepSeek, cqzrl"
 description = '''

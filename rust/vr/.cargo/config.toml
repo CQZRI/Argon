@@ -1,0 +1,2 @@
+[target.aarch64-linux-android]
+linker = "/opt/android-ndk-r27d/toolchains/llvm/prebuilt/linux-aarch64/bin/aarch64-linux-android24-clang"

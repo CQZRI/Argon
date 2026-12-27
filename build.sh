@@ -47,6 +47,7 @@ build_native() {
 
 RUST_BIN="${RUST_BIN:-/opt/rust195/bin}"
 RUST_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/lodrender-target}"
+VR_TARGET_DIR="${VR_CARGO_TARGET_DIR:-/tmp/vr-target}"
 
 build_rust() {
     echo "[rust] cargo build lodrender (aarch64-linux-android)"
@@ -57,6 +58,17 @@ build_rust() {
     cp "$RUST_TARGET_DIR/aarch64-linux-android/release/liblodrender.so" \
         "$P/src/main/resources/lod/native/linux-arm64/liblodrender.so"
     echo "[rust] ok"
+}
+
+build_vr() {
+    echo "[vr] cargo build vr (aarch64-linux-android)"
+    require "$RUST_BIN/cargo" "Rust 1.95 工具链（/opt/rust195）"
+    ( cd "$P/rust/vr" && PATH="$RUST_BIN:$PATH" CARGO_TARGET_DIR="$VR_TARGET_DIR" \
+        cargo build --release --target aarch64-linux-android )
+    mkdir -p "$P/src/main/resources/lod/native/linux-arm64"
+    cp "$VR_TARGET_DIR/aarch64-linux-android/release/libvr.so" \
+        "$P/src/main/resources/lod/native/linux-arm64/libvr.so"
+    echo "[vr] ok"
 }
 
 build_jar() {
@@ -75,14 +87,16 @@ build_jar() {
     ( cd "$P/libs/sodium-prebuilt" && zip -q -r "$OUT_JAR" \
         net assets META-INF LICENSE.md sodium-icon.png config-icon.png \
         sodium-common.mixins.json sodium-neoforge.mixins.json sodium-frapi.mixins.json )
-    ( cd "$P/src/main/resources" && zip -q -r "$OUT_JAR" \
-        assets linux lod META-INF vulkanmod.mixins.json vklibrary-sodium.mixins.json vklibrary-lod.mixins.json vulkanmod.accesswidener )
+    # 打包瘦身：只带 arm64 原生库（arm32 的 shaderc/vma 用不上）；旧的 wgpu lodrender 已退役不再打包
+    ( cd "$P/src/main/resources" && zip -q -9 -r "$OUT_JAR" \
+        assets linux lod META-INF vulkanmod.mixins.json vklibrary-sodium.mixins.json vklibrary-lod.mixins.json vulkanmod.accesswidener \
+        -x 'linux/arm32/*' 'lod/native/linux-arm64/liblodrender.so' )
 }
 
 verify() {
     echo "[verify] 产物一致性"
     unzip -t "$OUT_JAR" | tail -1
-    for entry in META-INF/neoforge.mods.toml vulkanmod.mixins.json vklibrary-sodium.mixins.json linux/arm64/libvulkanmod_native.so sodium-common.mixins.json net/caffeinemc/mods/sodium/neoforge/SodiumForgeMod.class lod/mod/LodProbeMod.class META-INF/services/net.caffeinemc.mods.sodium.client.services.PlatformRuntimeInformation; do
+    for entry in META-INF/neoforge.mods.toml vulkanmod.mixins.json vklibrary-sodium.mixins.json linux/arm64/libvulkanmod_native.so sodium-common.mixins.json net/caffeinemc/mods/sodium/neoforge/SodiumForgeMod.class lod/mod/LodProbeMod.class lod/native/linux-arm64/libvr.so META-INF/services/net.caffeinemc.mods.sodium.client.services.PlatformRuntimeInformation; do
         if unzip -l "$OUT_JAR" | grep -q "$entry"; then
             echo "  ok  $entry"
         else
@@ -96,7 +110,8 @@ verify() {
 case "$MODE" in
     --native-only) build_native ;;
     --rust-only)   build_rust ;;
+    --vr-only)     build_vr ;;
     --jar-only)    build_jar; verify ;;
-    all|"")        build_native; build_rust; build_jar; verify ;;
+    all|"")        build_native; build_rust; build_vr; build_jar; verify ;;
     *) echo "未知模式: $MODE" >&2; exit 1 ;;
 esac

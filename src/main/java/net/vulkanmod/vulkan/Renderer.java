@@ -253,6 +253,7 @@ public class Renderer {
     public static long vkmod$drawCalls = 0;
     public static long vkmod$realDraws = 0;
     private boolean vkmod$windowVulkanSet;
+    private static boolean vkmod$vrSkipLogged;
     public static long vkmod$renderPasses = 0;
     public static int vkmod$vpW = 0;
     public static int vkmod$vpH = 0;
@@ -524,6 +525,15 @@ public class Renderer {
 
     public void presentFrame(boolean flipWindowY) {
         if (!this.vkmod$hasPendingPresent) {
+            return;
+        }
+        if (lod.mc.VrHost.enabled()) {
+            if (!vkmod$vrSkipLogged) {
+                vkmod$vrSkipLogged = true;
+                Initializer.LOGGER.info("[vr] Java present skipped (Rust owns the window)");
+            }
+            this.vkmod$hasPendingPresent = false;
+            vkmod$completePresent();
             return;
         }
         this.vkmod$hasPendingPresent = false;

@@ -484,7 +484,7 @@ impl PhysicalDeviceFeatures {
             {
                 Some(
                     vk::PhysicalDeviceTimelineSemaphoreFeaturesKHR::default()
-                        .timeline_semaphore(private_caps.timeline_semaphores),
+                        .timeline_semaphore(private_caps.timeline_semaphores || private_caps.timeline_export),
                 )
             } else {
                 None
@@ -2659,6 +2659,15 @@ impl super::Instance {
             timeline_semaphores: phd_capabilities.properties.vendor_id != db::verisilicon::VENDOR
                 && !phd_capabilities.is_driver(vk::DriverId::IMAGINATION_PROPRIETARY)
                 && !workarounds.contains(super::Workarounds::DISABLE_TIMELINE_SEMAPHORES)
+                && match phd_features.timeline_semaphore {
+                    Some(features) => features.timeline_semaphore == vk::TRUE,
+                    None => phd_features
+                        .timeline_semaphore
+                        .is_some_and(|ext| ext.timeline_semaphore != 0),
+                },
+            // lodrender 临时解阻塞：Mali r<46 被 DISABLE_TIMELINE_SEMAPHORES 规避关掉特性，
+            // 但跨设备同步需要导出 timeline semaphore。这里只把设备特性打开，Fence 仍用 binary。
+            timeline_export: workarounds.contains(super::Workarounds::DISABLE_TIMELINE_SEMAPHORES)
                 && match phd_features.timeline_semaphore {
                     Some(features) => features.timeline_semaphore == vk::TRUE,
                     None => phd_features

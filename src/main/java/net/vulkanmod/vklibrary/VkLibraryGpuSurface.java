@@ -46,6 +46,7 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
 
     private final boolean shared;
     private GpuTextureView sharedPendingView;
+    private boolean rendererFrameSkipped;
 
     VkLibraryGpuSurface(VkLibraryDevice device, long window) {
         this.shared = device.context().isShared();
@@ -213,7 +214,12 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
         if (shared) {
             ensureOpen();
             VkLibraryRenderPass.nextDiagFrame();
-            Renderer.getInstance().beginSharedFrame();
+            boolean exclusive = lod.mc.VrHost.enabled() && lod.mc.VrHost.active()
+                    && lod.mc.VrOptions.exclusive();
+            this.rendererFrameSkipped = exclusive;
+            if (!exclusive) {
+                Renderer.getInstance().beginSharedFrame();
+            }
             return;
         }
         ensureConfigured();
@@ -242,7 +248,10 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
 
     @Override
     public void blitFromTexture(CommandEncoderBackend backend, GpuTextureView sourceView) {
-        if (shared) { this.sharedPendingView = sourceView; return; }
+        if (shared) {
+            this.sharedPendingView = this.rendererFrameSkipped ? null : sourceView;
+            return;
+        }
         ensureConfigured();
         if (currentImage == NO_IMAGE) throw new IllegalStateException("No swapchain image has been acquired");
         VkLibraryCommandEncoder encoder = (VkLibraryCommandEncoder)backend;
@@ -289,6 +298,11 @@ final class VkLibraryGpuSurface implements GpuSurfaceBackend {
     @Override
     public void present() {
         if (shared) {
+            if (this.rendererFrameSkipped) {
+                this.rendererFrameSkipped = false;
+                this.sharedPendingView = null;
+                return;
+            }
             Renderer renderer = Renderer.getInstance();
             GpuTextureView view = sharedPendingView;
             sharedPendingView = null;

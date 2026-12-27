@@ -18,6 +18,7 @@ public class VulkanFunctionProvider implements FunctionProvider {
     private final Function dlsym;
 
     public VulkanFunctionProvider() {
+        INSTANCE = this;
         NativeLibrary libdl = NativeLibrary.getInstance("dl");
         NativeLibrary libc = NativeLibrary.getInstance("c");
 
@@ -95,6 +96,12 @@ public class VulkanFunctionProvider implements FunctionProvider {
     }
 
     private static long fclHandle = 0;
+    private static VulkanFunctionProvider INSTANCE;
+
+    /** 当前 LWJGL 使用的函数解析器（libvr 需要拿到同一个 vkGetInstanceProcAddr）。 */
+    public static VulkanFunctionProvider instance() {
+        return INSTANCE;
+    }
 
     private static void probeVulkanEntries(Function dlopen, Function dlsym) {
         String[] libs = {

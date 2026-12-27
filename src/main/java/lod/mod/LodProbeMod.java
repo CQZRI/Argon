@@ -98,7 +98,7 @@ public final class LodProbeMod {
             if (!DONE.compareAndSet(false, true)) {
                 return;
             }
-            if (NativeAccel.enabled()) {
+            if (NativeAccel.enabled() && !lod.mc.VrHost.enabled()) {
                 try {
                     RustFramePipeline.start(minecraft.level);
                 }

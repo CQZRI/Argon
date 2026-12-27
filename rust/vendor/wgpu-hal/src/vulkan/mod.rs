@@ -448,6 +448,9 @@ struct RayTracingDeviceExtensionFunctions {
 struct PrivateCapabilities {
     image_view_usage: bool,
     timeline_semaphores: bool,
+    /// lodrender: 只在设备创建时打开 timelineSemaphore 特性（导出跨设备 timeline semaphore 用），
+    /// 内部 Fence 仍走原来的 binary fence 路径。
+    timeline_export: bool,
     texture_d24: bool,
     texture_d24_s8: bool,
     texture_s8: bool,

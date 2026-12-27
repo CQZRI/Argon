@@ -67,6 +67,27 @@ public final class LodQuadTree {
         return this.cache.computeIfAbsent(nodeKey2, nodeKey -> LodSection.sample(nodeKey, this.config, this.terrain));
     }
 
+    public int invalidateChunk(int chunkX, int chunkZ) {
+        long minX = (long) chunkX * 16L;
+        long minZ = (long) chunkZ * 16L;
+        long maxX = minX + 16L;
+        long maxZ = minZ + 16L;
+        int removed = 0;
+        var iterator = this.cache.entrySet().iterator();
+        while (iterator.hasNext()) {
+            NodeKey key = iterator.next().getKey();
+            long size = this.config.nodeSize(key.level());
+            long nodeMaxX = key.originX() + size;
+            long nodeMaxZ = key.originZ() + size;
+            if (key.originX() < maxX && nodeMaxX > minX
+                    && key.originZ() < maxZ && nodeMaxZ > minZ) {
+                iterator.remove();
+                removed++;
+            }
+        }
+        return removed;
+    }
+
     private double distanceToNode(int n, long l, long l2, double d, double d2) {
         double d3 = this.config.nodeSize(n);
         double d4 = Math.max(0.0, Math.max((double)l - d, d - ((double)l + d3)));

@@ -9,7 +9,7 @@ import java.nio.LongBuffer;
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.VK10.*;
 
-final class VkLibraryGpuTextureView extends GpuTextureView {
+final class VkLibraryGpuTextureView extends GpuTextureView implements VkImageViewHandle {
     private final VkLibraryDevice device;
     private final VkLibraryVulkanContext context;
     private final VkLibraryGpuTexture texture;
@@ -49,6 +49,8 @@ final class VkLibraryGpuTextureView extends GpuTextureView {
     }
 
     long handle() { return view; }
+
+    @Override public long vkImageViewHandle() { return view; }
     @Override public VkLibraryGpuTexture texture() { return texture; }
     @Override public synchronized boolean isClosed() { return closed; }
 
